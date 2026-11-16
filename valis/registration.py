@@ -4892,7 +4892,7 @@ class Valis(object):
                 if non_rigid_reg_params is None:
                     non_rigid_registrar_obj = non_rigid_registrar_cls()
                 else:
-                    nr = non_rigid_registrar_obj(**non_rigid_reg_params)
+                    non_rigid_registrar_obj = non_rigid_registrar_cls(**non_rigid_reg_params)
             else:
                 non_rigid_registrar_obj = non_rigid_registrar_cls
 
