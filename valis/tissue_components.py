@@ -75,6 +75,18 @@ def _fine_tissue_mask(processed, region_mask):
     if region_mask is not None:
         m[region_mask == 0] = 0
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return _remove_border_strips(m)
+
+
+def _remove_border_strips(m, max_thickness_frac=0.01):
+    """Drop thin objects touching the image border (slide/coverslip edges, scanner margins)."""
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+    H, W = m.shape
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        on_border = x == 0 or y == 0 or x + w >= W or y + h >= H
+        if on_border and area / max(w, h) < max_thickness_frac * max(H, W):
+            m[lab == i] = 0
     return m
 
 
