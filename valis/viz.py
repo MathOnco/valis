@@ -228,39 +228,28 @@ def get_grid(shape, grid_spacing, thickness=1):
         2, 1D arrays, which each element corresponding to a point in the grid
     """
 
+    # Vectorized version of nested loops. Points are returned in the same order
     all_rows = []
     all_cols = []
-    row_add_idx = 0
     for k in range(thickness):
-        for i in np.arange(grid_spacing - thickness, shape[0] + thickness, grid_spacing):
-            for j in np.arange(0, shape[1]):
-                if k%2 == 0:
-                    r = i + row_add_idx
-                elif k%2 != 0:
-                    r = i - row_add_idx
+        # Lines alternate above and below the grid line, moving further away
+        offset = (k + 1)//2 if k % 2 != 0 else k//2
+        sign = 1 if k % 2 == 0 else -1
+        r = np.arange(grid_spacing - thickness, shape[0] + thickness, grid_spacing) + sign*offset
+        r = r[(r >= 0) & (r < shape[0])]
+        all_rows.append(np.repeat(r, shape[1]))
+        all_cols.append(np.tile(np.arange(0, shape[1]), len(r)))
 
-                if r >= 0 and r < shape[0]:
-                    all_rows.append(r)
-                    all_cols.append(j)
-
-        if k % 2 == 0:
-            row_add_idx += 1
-
-    col_add_idx = 0
     for k in range(thickness):
-        for j in np.arange(grid_spacing - thickness, shape[1], grid_spacing):
-            for i in np.arange(0, shape[0]):
-                if k%2 == 0:
-                    c = j + col_add_idx
-                elif k%2 != 0:
-                    c = j - col_add_idx
+        offset = (k + 1)//2 if k % 2 != 0 else k//2
+        sign = 1 if k % 2 == 0 else -1
+        c = np.arange(grid_spacing - thickness, shape[1], grid_spacing) + sign*offset
+        c = c[(c >= 0) & (c < shape[1])]
+        all_rows.append(np.tile(np.arange(0, shape[0]), len(c)))
+        all_cols.append(np.repeat(c, shape[0]))
 
-                if c >= 0 and c < shape[1]:
-                    all_rows.append(i)
-                    all_cols.append(c)
-
-        if k % 2 == 0:
-            col_add_idx += 1
+    all_rows = np.concatenate(all_rows) if len(all_rows) > 0 else np.array([])
+    all_cols = np.concatenate(all_cols) if len(all_cols) > 0 else np.array([])
 
     return np.array(all_rows, dtype=uniTupleDtype), np.array(all_cols, dtype=uniTupleDtype)
 

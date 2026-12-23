@@ -34,7 +34,7 @@ from colorama import Fore
 import jpype
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from threadpoolctl import threadpool_limits
+from threadpoolctl import ThreadpoolController
 
 from . import feature_matcher
 from . import serial_rigid
@@ -132,6 +132,21 @@ SAVING_IMG_MSG = "Saving images"
 PROCESS_IMG_MSG, NORM_IMG_MSG, DENOISE_MSG = valtils.pad_strings([PROCESS_IMG_MSG, NORM_IMG_MSG, DENOISE_MSG])
 
 
+_THREADPOOL_CONTROLLER = None
+
+
+def _get_threadpool_controller():
+    """ThreadpoolController that finds the loaded BLAS/OpenMP libraries.
+    Created once, in the calling (main) thread: scanning libraries from several
+    threads at once can deadlock (dl_iterate_phdr holds the loader lock while waiting for the GIL).
+    """
+    global _THREADPOOL_CONTROLLER
+    if _THREADPOOL_CONTROLLER is None:
+        _THREADPOOL_CONTROLLER = ThreadpoolController()
+
+    return _THREADPOOL_CONTROLLER
+
+
 @contextmanager
 def _limit_inner_threads(n_workers):
     """Limit the threads used by libraries (BLAS, OpenCV, torch) while
@@ -139,12 +154,13 @@ def _limit_inner_threads(n_workers):
     OpenMP limits are per-thread, so they are set inside each worker (see `parallel_map`).
     """
     inner = max(1, valtils.get_ncpus_available() // max(1, n_workers))
+    controller = _get_threadpool_controller()
     prev_cv2 = cv2.getNumThreads()
     prev_torch = torch.get_num_threads()
     cv2.setNumThreads(inner)
     torch.set_num_threads(inner)
     try:
-        with threadpool_limits(limits=inner, user_api="blas"):
+        with controller.limit(limits=inner, user_api="blas"):
             yield inner
     finally:
         cv2.setNumThreads(prev_cv2)
@@ -166,8 +182,10 @@ def parallel_map(fxn, items, n_workers=None, desc=None, unit="image"):
         return [fxn(x) for x in to_iter]
 
     with _limit_inner_threads(n_workers) as inner:
+        controller = _get_threadpool_controller()
+
         def _run(x):
-            with threadpool_limits(limits=inner, user_api="openmp"):
+            with controller.limit(limits=inner, user_api="openmp"):
                 return fxn(x)
 
         with ThreadPoolExecutor(max_workers=n_workers) as executor:
