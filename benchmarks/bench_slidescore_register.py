@@ -35,7 +35,10 @@ def n_tiles(w, h, ts):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--root", required=True)
+    p.add_argument("--root", default=None)
+    p.add_argument("--slidescore-images", default=None,
+                   help="comma-separated image ids on the real server (read-only) instead of the mock")
+    p.add_argument("--slidescore-study", type=int, default=3)
     p.add_argument("--src", default=None)
     p.add_argument("--out", required=True)
     p.add_argument("--label", default="run")
@@ -47,8 +50,9 @@ def main():
     if os.path.exists(args.out):
         shutil.rmtree(args.out)
     os.makedirs(args.out)
-    index = sm.load_index(args.root)
-    src = args.src or os.path.dirname(next(iter(index.values()))["src"])
+    if not args.slidescore_images:
+        index = sm.load_index(args.root)
+        src = args.src or os.path.dirname(next(iter(index.values()))["src"])
 
     from valis import registration, slide_io
     br.instrument()
@@ -67,16 +71,16 @@ def main():
     slide_io.SlideScoreSlideReader.slide2image = logged
 
     extra = json.loads(args.valis_kwargs)
-    with sm.MockServerProcess(args.root, latency_ms=args.latency_ms) as srv:
-        readers = sm.make_readers(args.root, srv.base, json.loads(args.reader_kwargs))
-        srv.reset()
+    def _run(readers, reset, stats, src, img_list=None):
+        reset()
         t0 = time.perf_counter()
-        reg = registration.Valis(src, args.out, name="bench", **extra)
-        rigid, non_rigid, error_df = reg.register(reader_dict=readers)
+        kw = dict(extra)
+        if img_list is not None:
+            kw["img_list"] = img_list
+        reg = registration.Valis(src, args.out, name="bench", **kw)
+        _, _, error_df = reg.register(reader_dict=readers)
         total = time.perf_counter() - t0
-        stats = srv.stats()
-
-        # convert_imgs level choice vs one level smaller
+        st = stats()
         lvl_report = []
         for r in readers.values():
             dims = r.metadata.slide_dimensions
@@ -91,6 +95,29 @@ def main():
                                "used_tiles": n_tiles(*dims[used], ts),
                                "alt_level": alt, "alt_wh": [int(v) for v in dims[alt]],
                                "alt_tiles": n_tiles(*dims[alt], ts)})
+        return total, st, error_df, lvl_report
+
+    if args.slidescore_images:
+        import tempfile
+        import ss_real
+        ss_real.install_counters()
+        ids = [int(x) for x in args.slidescore_images.split(",")]
+        readers = ss_real.make_real_readers(ids, args.slidescore_study,
+                                            reader_kwargs=json.loads(args.reader_kwargs))
+        src = f"slidescore study {args.slidescore_study} images {args.slidescore_images}"
+        args.latency_ms = "real"
+
+        def stats():
+            c = ss_real.snapshot()
+            return {"tiles": c["tile_requests"], "api_requests": c["other_requests"],
+                    "connections": c["new_connections"]}
+        total, stats, error_df, lvl_report = _run(
+            readers, ss_real.reset_counters, stats, tempfile.mkdtemp(prefix="valis_src_"),
+            img_list=list(readers.keys()))
+    else:
+        with sm.MockServerProcess(args.root, latency_ms=args.latency_ms) as srv:
+            readers = sm.make_readers(args.root, srv.base, json.loads(args.reader_kwargs))
+            total, stats, error_df, lvl_report = _run(readers, srv.reset, srv.stats, src)
     try:
         registration.kill_jvm()
     except Exception:

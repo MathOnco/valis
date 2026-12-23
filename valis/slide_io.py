@@ -2895,6 +2895,10 @@ _SS_DEFAULT_TIMEOUT_S = (10, 60)  # (connect, read)
 _SS_DEFAULT_TILE_CACHE_MB = 256
 _SS_RETRY_STATUS = frozenset([429, 500, 502, 503, 504])
 _SS_AUTH_STATUS = frozenset([401, 403])
+# Process-wide cap on concurrent tile requests over all readers (VALIS may read several
+# slides at once); keeps load on the SlideScore server polite.
+_SS_MAX_INFLIGHT = int(os.environ.get("VALIS_SLIDESCORE_MAX_INFLIGHT", 32))
+_SS_INFLIGHT = _ss_threading.BoundedSemaphore(max(1, _SS_MAX_INFLIGHT))
 
 
 class _SlideScoreTileError(Exception):
@@ -3143,8 +3147,9 @@ class SlideScoreSlideReader(SlideReader):
             retryable = False
             try:
                 self.n_tile_requests += 1
-                response = session.get(url, cookies={"t": img_auth["cookiePart"]},
-                                       timeout=self.request_timeout)
+                with _SS_INFLIGHT:
+                    response = session.get(url, cookies={"t": img_auth["cookiePart"]},
+                                           timeout=self.request_timeout)
                 status = response.status_code
                 if status < 400:
                     return response.content
