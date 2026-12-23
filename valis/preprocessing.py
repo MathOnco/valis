@@ -23,7 +23,6 @@ import matplotlib.pyplot as plt
 import shapely
 from shapely import ops
 import einops
-import threading
 
 from . import slide_io
 from . import warp_tools
@@ -33,11 +32,6 @@ from . import valtils
 colour_convert = valtils.colour_convert
 Jab_to_JCh = valtils.Jab_to_JCh
 RGB_to_IHLS = valtils.RGB_to_IHLS
-
-# sklearn's KMeans gives slightly different results when several threads run it
-# at once (it changes the process-wide BLAS/OpenMP thread limits while fitting),
-# so KMeans calls used to create masks are serialized when images are processed in parallel.
-_KMEANS_LOCK = threading.RLock()
 
 # DEFAULT_COLOR_STD_C = 0.01 # jzazbz
 DEFAULT_COLOR_STD_C = 0.2 # cam16-ucs
@@ -1720,8 +1714,7 @@ def entropy_mask(img, cspace="Hunter LAB", irreg_thresh=0.0, rel_min_size=0.2):
     to_cluster_jab = rgb2jab(img, cspace=cspace)
     mean_rgb, color_mask, filtered_label_counts, color_clusterer = find_dominant_colors(img, cspace=cspace, return_xy_clusterer=True, jab_img=to_cluster_jab)
     xy = to_cluster_jab[..., 1:].reshape((-1, 2))
-    with _KMEANS_LOCK:
-        clustered_xy_idx = color_clusterer.predict(xy)
+    clustered_xy_idx = color_clusterer.predict(xy)
 
     mean_jab = rgb2jab(mean_rgb, cspace)
     mean_jch = Jab_to_JCh(mean_jab)
@@ -2051,8 +2044,7 @@ def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0
                 k_centroids_xy = initial_xy[diff_idx]
 
             temp_xy_clusterer = cluster.KMeans(n_clusters=i, init=k_centroids_xy, random_state=0)
-            with _KMEANS_LOCK:
-                temp_xy_clusterer.fit(xy)
+            temp_xy_clusterer.fit(xy)
             k_intertia.append(temp_xy_clusterer.inertia_)
             cluster_number.append(i)
             cluster_centroids.append(temp_xy_clusterer.cluster_centers_)
@@ -2073,8 +2065,7 @@ def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0
         intial_cluster_centers = initial_xy
 
     xy_clusterer = cluster.KMeans(n_clusters=n_colors, init=intial_cluster_centers, random_state=0)
-    with _KMEANS_LOCK:
-        labels = xy_clusterer.fit_predict(xy, sample_weight=weights)
+    labels = xy_clusterer.fit_predict(xy, sample_weight=weights)
     unique_labels, label_counts = np.unique(labels, return_counts=True)
     if hasattr(xy_clusterer, "cluster_centers_"):
         xy_centroids = xy_clusterer.cluster_centers_
@@ -2138,8 +2129,7 @@ def quantize_image(img, jscalar=1.0, cluster_cspace="Hunter Lab", n_colors=None)
 
     to_cluster_jab = rgb2jab(img, cspace=cluster_cspace)
     xy = to_cluster_jab[..., 1:].reshape((-1, 2))
-    with _KMEANS_LOCK:
-        clustered_xy_idx = color_clusterer.predict(xy)
+    clustered_xy_idx = color_clusterer.predict(xy)
 
     clustered_ab = color_clusterer.cluster_centers_[clustered_xy_idx].reshape((*img.shape[0:2], 2))
     j = jscalar*to_cluster_jab[..., 0]
