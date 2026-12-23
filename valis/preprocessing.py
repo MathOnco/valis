@@ -402,7 +402,7 @@ class StainFlattener(ImageProcesser):
             self.n_colors = n_colors
             clusterer = MiniBatchKMeans(n_clusters=n_colors,
                                         reassignment_ratio=0,
-                                        n_init=3)
+                                        n_init=3, random_state=0)
             clusterer.fit(x)
         else:
             k, clusterer = estimate_k(x, max_k=max_colors)
@@ -437,7 +437,7 @@ class StainFlattener(ImageProcesser):
             self.n_colors = n_colors
             clusterer = MiniBatchKMeans(n_clusters=n_colors,
                                         reassignment_ratio=0,
-                                        n_init=3)
+                                        n_init=3, random_state=0)
             clusterer.fit(x)
         else:
             k, clusterer = estimate_k(x, max_k=max_colors)
@@ -1220,7 +1220,7 @@ def estimate_k(x, max_k=100, step_size=10):
         for i in potential_c:
 
             try:
-                clusterer = cluster.MiniBatchKMeans(n_clusters=i, n_init=3)
+                clusterer = cluster.MiniBatchKMeans(n_clusters=i, n_init=3, random_state=0)
                 clusterer.fit(x)
 
             except Exception as e:
@@ -1931,6 +1931,18 @@ def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0
 
 
 
+def _single_thread_blas_omp():
+    """Run the enclosed code with OpenMP/BLAS limited to one thread.
+
+    sklearn's KMeans sums over chunks in parallel, so its result depends on the
+    thread count and scheduling. In `find_dominant_colors` that flips which
+    colour is called background and changes the tissue mask from run to run.
+    The data clustered there is a small 2D histogram, so one thread costs nothing.
+    """
+    from threadpoolctl import threadpool_limits
+    return threadpool_limits(limits=1)
+
+
 def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0001, n_bins=50, max_colors=5, n_colors=None, cluster_estimation="unimodal", return_xy_clusterer=False, jab_img=None):
     """ Find most common colors in the image
 
@@ -2044,7 +2056,8 @@ def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0
                 k_centroids_xy = initial_xy[diff_idx]
 
             temp_xy_clusterer = cluster.KMeans(n_clusters=i, init=k_centroids_xy, random_state=0)
-            temp_xy_clusterer.fit(xy)
+            with _single_thread_blas_omp():
+                temp_xy_clusterer.fit(xy)
             k_intertia.append(temp_xy_clusterer.inertia_)
             cluster_number.append(i)
             cluster_centroids.append(temp_xy_clusterer.cluster_centers_)
@@ -2065,7 +2078,8 @@ def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0
         intial_cluster_centers = initial_xy
 
     xy_clusterer = cluster.KMeans(n_clusters=n_colors, init=intial_cluster_centers, random_state=0)
-    labels = xy_clusterer.fit_predict(xy, sample_weight=weights)
+    with _single_thread_blas_omp():
+        labels = xy_clusterer.fit_predict(xy, sample_weight=weights)
     unique_labels, label_counts = np.unique(labels, return_counts=True)
     if hasattr(xy_clusterer, "cluster_centers_"):
         xy_centroids = xy_clusterer.cluster_centers_
