@@ -379,13 +379,14 @@ def find_shared_tissue_masks(valis_obj, processor_dict, params=None):
         summary[nm] = {"n_components": d["n"], "kept": sorted(d["keep"]), "dropped": dropped,
                        "span": d.get("comp_span"), "links": d.get("pair_links")}
         # only act if a dropped piece is actually inside the mask VALIS would use
+        # and only if it would extend the mask beyond the kept tissue (pieces inside the kept
+        # tissue's bounding box, e.g. debris, do not change a bounding-box mask)
         pm_ = proc_masks[nm] > 0
-        relevant = [c for c in dropped if pm_[d["labels"] == c].mean() > 0.1]
-        summary[nm]["dropped_in_mask"] = relevant
-        if not relevant:
-            continue
         region = _keep_region(d)
-        if region.max() == 0:
+        relevant = [c for c in dropped if pm_[d["labels"] == c].mean() > 0.1
+                    and (region[d["labels"] == c] == 0).mean() > 0.5]
+        summary[nm]["dropped_in_mask"] = relevant
+        if not relevant or region.max() == 0:
             continue
         out[nm] = (region, region)
     valis_obj.tissue_components_summary = summary
