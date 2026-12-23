@@ -137,17 +137,18 @@ def test_retries_recover_transient_5xx(mock_root):
         srv.shutdown()
 
 
-def test_persistent_failure_gives_black_tiles_and_warning(mock_root, capsys):
+def test_persistent_failure_gives_black_tiles_and_warning(mock_root):
     srv, base = _server(mock_root, fail_first=100)
     try:
         r = _reader(mock_root, base, retry_backoff_s=0.001, max_retries=1)
-        got = r.slide2image(level=1)
+        with pytest.warns(UserWarning) as rec:
+            got = r.slide2image(level=1)
         assert got.shape == (H // 2, W // 2, 3)
         assert not got.any()
         n_tiles = int(np.ceil(W / 2 / TS) * np.ceil(H / 2 / TS))
         assert r.n_failed_tiles == n_tiles
         assert srv.stats.tiles == 2 * n_tiles  # 1 try + 1 retry each
-        assert f"{n_tiles} of {n_tiles} tiles" in capsys.readouterr().out
+        assert any(f"{n_tiles} of {n_tiles} tiles" in str(w.message) for w in rec)
     finally:
         srv.shutdown()
 
