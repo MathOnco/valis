@@ -10,6 +10,8 @@ from skimage.feature import peak_local_max
 from sklearn.cluster import estimate_bandwidth, MiniBatchKMeans, MeanShift
 import numpy as np
 import cv2
+from threadpoolctl import ThreadpoolController
+import os
 from skimage import color as skcolor
 import pyvips
 import colour
@@ -225,7 +227,7 @@ class OD(ImageProcesser):
 
     def create_mask(self):
 
-        tissue_mask = entropy_mask(self.image)
+        tissue_mask = tissue_mask_for_brightfield(self.image)
         mask = mask2bbox_mask(tissue_mask)
 
         return mask
@@ -1709,6 +1711,116 @@ def remove_regular_shapes(mask, irreg_thresh=0.05):
     return irreg_mask
 
 
+# Which tissue mask `OD.create_mask` uses: "od" (with entropy fallback) or "entropy".
+# Can be overridden with the VALIS_TISSUE_MASK environment variable.
+DEFAULT_TISSUE_MASK = "od"
+
+
+def tissue_mask_for_brightfield(img, method=None):
+    """Tissue mask for a brightfield RGB thumbnail, using `DEFAULT_TISSUE_MASK`.
+
+    "od" uses `od_tissue_mask` and falls back to `entropy_mask` if that finds no tissue.
+    """
+    method = method or os.environ.get("VALIS_TISSUE_MASK", DEFAULT_TISSUE_MASK)
+    if method == "od":
+        m = od_tissue_mask(img)
+        if m.sum() > 0.005 * m.size:
+            return m
+    return entropy_mask(img)
+
+
+def od_tissue_mask(img, min_od=0.02, od_above_bg=0.012, rel_min_size=0.1):
+    """Tissue mask from optical density relative to the slide's own background.
+
+    Unlike `entropy_mask`, this keeps faint tissue around densely stained regions
+    (e.g. counterstained stroma on IHC slides) and is not fooled by whole-glass
+    scans: dark neutral areas (slide holder, labels), thin structures (coverslip
+    edges, scratches) and strips or frames along the image border are removed.
+
+    Parameters
+    ----------
+    img : np.ndarray
+        RGB uint8 image, usually a ~1000 px thumbnail.
+
+    min_od : float
+        Minimum optical density (max over channels, after smoothing) for tissue.
+
+    od_above_bg : float
+        Tissue must also exceed the 25th percentile of OD by this much, which
+        adapts the threshold to uneven or tinted glass.
+
+    rel_min_size : float
+        Pieces smaller than this fraction of the largest piece are dropped.
+
+    Returns
+    -------
+    mask : np.ndarray
+        uint8 mask, 255 where there is tissue.
+    """
+    f = img[..., :3].astype(np.float32)
+    H, W = f.shape[0:2]
+    md = max(H, W)
+    lum = f.mean(axis=2)
+    chroma = f.max(axis=2) - f.min(axis=2)
+
+    bright = lum >= np.percentile(lum, 50)
+    bg = np.array([np.percentile(f[..., c][bright], 90) for c in range(3)])
+    od = np.clip(-np.log10(np.clip(f, 1, None)/np.clip(bg, 1, None)), 0, None).max(axis=2)
+    od[(lum < 90) & (chroma < 30)] = 0  # slide holder, labels, pen: dark and grey
+    od = cv2.GaussianBlur(od, (0, 0), md/512)
+
+    t = max(min_od, np.percentile(od, 25) + od_above_bg)
+    m = od > t
+    r = max(2, round(md/300))
+    m = morphology.binary_opening(m, morphology.disk(r))
+    m = morphology.binary_closing(m, morphology.disk(2*r))
+
+    # Cut thin bridges (e.g. faint tissue touching a coverslip edge) so that
+    # frames and tissue become separate pieces: keep only what is near a thick core
+    big_r = max(3, round(0.012*md))
+    core = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*big_r+1, 2*big_r+1)))
+    near_core = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*big_r+1, 2*big_r+1))) > 0
+    m = m & near_core
+    # Fill holes only after thin frames are gone, else a closed coverslip edge fills the slide
+    m = ndimage.binary_fill_holes(m)
+
+    labeled = measure.label(m)
+    regions = measure.regionprops(labeled)
+    keep = np.zeros((H, W), dtype=np.uint8)
+    if len(regions) == 0:
+        return keep
+
+    dist = ndimage.distance_transform_edt(m)
+    candidates = []
+    for rp in regions:
+        rr, cc = rp.coords[:, 0], rp.coords[:, 1]
+        if dist[rr, cc].max() < 0.015*md:
+            continue  # thin: coverslip edges, scratches
+        r0, c0, r1, c1 = rp.bbox
+        touches_border = r0 == 0 or c0 == 0 or r1 == H or c1 == W
+        if touches_border and rp.extent < 0.3:
+            continue  # frame along the coverslip or slide edge
+        bh, bw = r1 - r0, c1 - c0
+        if min(bh, bw) < 0.05*md and max(bh, bw) > 6*min(bh, bw):
+            continue  # long strip, e.g. shadow along the slide edge
+        if max(bh, bw) >= 2.5*min(bh, bw):
+            along_long_side = (r0 == 0 or r1 == H) if bw > bh else (c0 == 0 or c1 == W)
+            if along_long_side:
+                continue  # band lying along the slide edge (label area, holder shadow)
+        candidates.append(rp)
+
+    if len(candidates) == 0:
+        return keep
+
+    # Size filter only after removing edges and frames, which can be the largest piece
+    largest = max(rp.area for rp in candidates)
+    for rp in candidates:
+        if rp.area >= rel_min_size*largest:
+            keep[rp.coords[:, 0], rp.coords[:, 1]] = 255
+
+    return keep
+
+
 def entropy_mask(img, cspace="Hunter LAB", irreg_thresh=0.0, rel_min_size=0.2):
     # Detect and mask out backround (brightest and least colorful)
     to_cluster_jab = rgb2jab(img, cspace=cspace)
@@ -1931,6 +2043,11 @@ def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0
 
 
 
+# Found once at import: scanning the loaded libraries from several threads at
+# once (as threadpool_limits does on every call) can deadlock in dl_iterate_phdr.
+_THREADPOOL_CONTROLLER = ThreadpoolController()
+
+
 def _single_thread_blas_omp():
     """Run the enclosed code with OpenMP/BLAS limited to one thread.
 
@@ -1939,8 +2056,7 @@ def _single_thread_blas_omp():
     colour is called background and changes the tissue mask from run to run.
     The data clustered there is a small 2D histogram, so one thread costs nothing.
     """
-    from threadpoolctl import threadpool_limits
-    return threadpool_limits(limits=1)
+    return _THREADPOOL_CONTROLLER.limit(limits=1)
 
 
 def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0001, n_bins=50, max_colors=5, n_colors=None, cluster_estimation="unimodal", return_xy_clusterer=False, jab_img=None):
