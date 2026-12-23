@@ -15,6 +15,9 @@ import pandas as pd
 import pickle
 import pyvips
 import inspect
+import queue
+from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 
 from . import warp_tools
 from . import non_rigid_registrars
@@ -28,6 +31,9 @@ IMG_LIST_KEY = "img_list"
 IMG_F_LIST_KEY = "img_f_list"
 IMG_NAME_KEY = "name_list"
 MASK_LIST_KEY = "mask_list"
+
+# Environment variable that sets the number of threads used to register image pairs in parallel
+N_WORKERS_ENV = "VALIS_NON_RIGID_WORKERS"
 
 def get_matching_xy_from_rigid_registrar(rigid_registrar, ref_img_name=None):
     """Get matching keypoints to use in serial non-rigid registration
@@ -293,6 +299,7 @@ class NonRigidZImage(object):
         self.warped_grid = None
         self.bk_dxdy = None
         self.fwd_dxdy = None
+        self._pending = None
 
         self.is_vips = isinstance(image, pyvips.Image)
         self.shape = self.get_shape(image)
@@ -354,7 +361,7 @@ class NonRigidZImage(object):
         return init_kwargs, reg_kwargs
 
     def calc_deformation(self, registered_fixed_image, non_rigid_reg_obj,
-                         bk_dxdy=None, params=None, mask=None):
+                         bk_dxdy=None, params=None, mask=None, executor=None):
         """
         Finds the non-rigid deformation fields that align this ("moving") image
         to the "fixed" image
@@ -386,6 +393,11 @@ class NonRigidZImage(object):
             2D array with shape (P,Q) where non-zero pixel values are foreground,
             and 0 is background, which is ignnored during registration. If None,
             then all non-zero pixels in images will be used to create the mask.
+
+        executor : concurrent.futures.Executor, optional
+            If provided, the inverse displacement field (`fwd_dxdy`) and
+            `warped_grid` are calculated in the background using this executor.
+            Call `wait_for_deformation` before using them.
 
         """
 
@@ -488,10 +500,15 @@ class NonRigidZImage(object):
         if hasattr(non_rigid_reg_obj, "fwd_dxdy"):
             # Already calculated
             self.fwd_dxdy = non_rigid_reg_obj.fwd_dxdy
-        else:
+            self._pending = None
+        elif executor is None:
             self.fwd_dxdy = warp_tools.get_inverse_field(self.bk_dxdy)
+        else:
+            # Inverse isn't needed by the next pair in the chain, so it
+            # (and the grid image) are calculated in the background
+            self._pending = executor.submit(self._finish_deformation)
 
-        if not self.is_vips:
+        if executor is None and not self.is_vips:
             # If dxdy is a pyvips.Image, it's likely the displacement is too large to draw
             self.warped_grid = viz.color_displacement_grid(*self.bk_dxdy)
 
@@ -500,6 +517,29 @@ class NonRigidZImage(object):
                                                   out_shape_rc=self.shape)
 
         return bk_dxdy_from_ref
+
+    def _finish_deformation(self):
+        """Calculate the parts of the deformation that later pairs don't need
+        """
+        if self.fwd_dxdy is None:
+            self.fwd_dxdy = warp_tools.get_inverse_field(self.bk_dxdy)
+
+        if not self.is_vips:
+            # If dxdy is a pyvips.Image, it's likely the displacement is too large to draw
+            self.warped_grid = viz.color_displacement_grid(*self.bk_dxdy)
+
+    def wait_for_deformation(self):
+        """Block until background calculations started by `calc_deformation` finish
+        """
+        pending = self.__dict__.get("_pending")
+        if pending is not None:
+            pending.result()
+            self._pending = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_pending", None)
+        return state
 
 
 class SerialNonRigidRegistrar(object):
@@ -568,7 +608,8 @@ class SerialNonRigidRegistrar(object):
     """
 
     def __init__(self, src, reference_img_f=None, moving_to_fixed_xy=None,
-                 mask=None, name=None, align_to_reference=False, compose_transforms=True):
+                 mask=None, name=None, align_to_reference=False, compose_transforms=True,
+                 n_workers=None):
         """
         Parameters
         ----------
@@ -661,6 +702,7 @@ class SerialNonRigidRegistrar(object):
         self.ref_img_name = None
         self.ref_img_idx = None
         self.compose_transforms = compose_transforms
+        self.n_workers = n_workers
 
         self.align_to_reference = align_to_reference
         self.generate_non_rigid_obj_list(reference_img_f, moving_to_fixed_xy)
@@ -856,39 +898,132 @@ class SerialNonRigidRegistrar(object):
             converted to strings.
 
         """
-        current_dxdy = None
         self.non_rigid_reg_params = non_rigid_reg_params
         iter_order = warp_tools.get_alignment_indices(self.size, self.ref_img_idx)
-
         is_tiler = non_rigid_reg_obj.__class__.__name__ == non_rigid_registrars.NonRigidTileRegistrar.__name__
-        for moving_idx, fixed_idx in tqdm(iter_order, desc="Finding non-rigid transforms", unit="image"):
-            moving_obj = self.non_rigid_obj_list[moving_idx]
-            fixed_obj = self.non_rigid_obj_list[fixed_idx]
 
-            if self.compose_transforms:
-                if fixed_obj.stack_idx == self.ref_img_idx:
-                    current_dxdy = None
-                else:
-                    current_dxdy = updated_dxdy
+        # Each pair registers the moving image to the *registered* fixed
+        # image (and, if `compose_transforms`, starts from the fixed image's
+        # accumulated displacement), so pairs within a chain leading away from
+        # the reference must be done in order. The chains on either side of the
+        # reference image are independent, and so are registered in parallel.
+        # The inverse displacement fields are not needed by the next pair, and
+        # so are calculated in the background.
+        chains = []
+        for moving_idx, fixed_idx in iter_order:
+            if fixed_idx == self.ref_img_idx or len(chains) == 0:
+                chains.append([])
+            chains[-1].append((moving_idx, fixed_idx))
 
-            if moving_obj.mask is not None:
-                if self.mask is not None:
-                    reg_mask = preprocessing.combine_masks(self.mask, moving_obj.mask, op="and")
-                else:
-                    reg_mask = moving_obj.mask
+        n_workers = self.get_n_workers(len(iter_order))
+        # Tiled registration already registers tiles in parallel
+        n_chain_workers = 1 if is_tiler else min(n_workers, len(chains))
 
-            elif self.mask is not None:
-                reg_mask = self.mask
+        pbar = tqdm(total=len(iter_order), desc="Finding non-rigid transforms", unit="image")
+
+        def register_chain(chain, reg_obj, executor):
+            current_dxdy = None
+            updated_dxdy = None
+            for moving_idx, fixed_idx in chain:
+                moving_obj = self.non_rigid_obj_list[moving_idx]
+                fixed_obj = self.non_rigid_obj_list[fixed_idx]
+
+                if self.compose_transforms:
+                    if fixed_obj.stack_idx == self.ref_img_idx:
+                        current_dxdy = None
+                    else:
+                        current_dxdy = updated_dxdy
+
+                reg_mask = self._get_pair_mask(moving_obj)
+
+                nr_reg_params = self.update_img_params(reg_obj, non_rigid_reg_params, img_params, moving_name=moving_obj.name, fixed_name=fixed_obj.name, is_tiler=is_tiler)
+                updated_dxdy = moving_obj.calc_deformation(registered_fixed_image=fixed_obj.registered_img,
+                                            non_rigid_reg_obj=reg_obj,
+                                            bk_dxdy=current_dxdy,
+                                            params=nr_reg_params,
+                                            mask=reg_mask,
+                                            executor=executor
+                                            )
+                pbar.update(1)
+
+        self._run_in_parallel(register_chain, chains, non_rigid_reg_obj,
+                              n_task_workers=n_chain_workers,
+                              n_workers=n_workers)
+        pbar.close()
+
+    def get_n_workers(self, n_tasks):
+        """Number of threads used to register pairs of images in parallel
+
+        Set with the `n_workers` attribute/argument, or the
+        VALIS_NON_RIGID_WORKERS environment variable. Defaults to
+        the number of available CPUs. 1 = no parallelization.
+        """
+        n_workers = getattr(self, "n_workers", None)
+        if n_workers is None:
+            n_workers = os.environ.get(N_WORKERS_ENV, None)
+        if n_workers is None:
+            n_workers = valtils.get_ncpus_available()
+
+        n_workers = int(n_workers)
+        return max(1, min(n_workers, max(1, n_tasks)))
+
+    def _get_pair_mask(self, moving_obj):
+        if moving_obj.mask is not None:
+            if self.mask is not None:
+                reg_mask = preprocessing.combine_masks(self.mask, moving_obj.mask, op="and")
             else:
-                reg_mask is None
+                reg_mask = moving_obj.mask
 
-            nr_reg_params = self.update_img_params(non_rigid_reg_obj, non_rigid_reg_params, img_params, moving_name=moving_obj.name, fixed_name=fixed_obj.name, is_tiler=is_tiler)
-            updated_dxdy = moving_obj.calc_deformation(registered_fixed_image=fixed_obj.registered_img,
-                                        non_rigid_reg_obj=non_rigid_reg_obj,
-                                        bk_dxdy=current_dxdy,
-                                        params=nr_reg_params,
-                                        mask=reg_mask
-                                        )
+        elif self.mask is not None:
+            reg_mask = self.mask
+        else:
+            reg_mask = None
+
+        return reg_mask
+
+    def _run_in_parallel(self, task_fxn, tasks, non_rigid_reg_obj, n_task_workers, n_workers):
+        """Run `task_fxn(task, reg_obj, executor)` for each task
+
+        Each concurrently running task gets its own copy of
+        `non_rigid_reg_obj`, because registering stores state on the object.
+        `executor` is used to calculate inverse displacement fields in the
+        background. Waits for all background work before returning.
+        """
+
+        if n_workers <= 1:
+            # Original, sequential behavior
+            for task in tasks:
+                task_fxn(task, non_rigid_reg_obj, None)
+            return
+
+        inv_executor = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="valis_nr_inv")
+        try:
+            if n_task_workers <= 1:
+                for task in tasks:
+                    task_fxn(task, non_rigid_reg_obj, inv_executor)
+            else:
+                # One registrar per worker thread
+                reg_obj_pool = queue.SimpleQueue()
+                reg_obj_pool.put(non_rigid_reg_obj)
+                for _ in range(n_task_workers - 1):
+                    reg_obj_pool.put(deepcopy(non_rigid_reg_obj))
+
+                def run_task(task):
+                    reg_obj = reg_obj_pool.get()
+                    try:
+                        task_fxn(task, reg_obj, inv_executor)
+                    finally:
+                        reg_obj_pool.put(reg_obj)
+
+                with ThreadPoolExecutor(max_workers=n_task_workers, thread_name_prefix="valis_nr") as task_executor:
+                    futures = [task_executor.submit(run_task, task) for task in tasks]
+                    for f in futures:
+                        f.result()
+
+            for nr_obj in self.non_rigid_obj_list:
+                nr_obj.wait_for_deformation()
+        finally:
+            inv_executor.shutdown(wait=True)
 
 
     def register_to_ref(self, non_rigid_reg_obj, non_rigid_reg_params=None, img_params=None):
@@ -911,19 +1046,31 @@ class SerialNonRigidRegistrar(object):
         ref_nr_obj = self.non_rigid_obj_list[self.ref_img_idx]
         ref_img = ref_nr_obj.image
         is_tiler = non_rigid_reg_obj.__class__.__name__ == non_rigid_registrars.NonRigidTileRegistrar.__name__
-        for moving_idx in tqdm(range(self.size), desc="Finding non-rigid transforms", unit="image"):
-            moving_obj = self.non_rigid_obj_list[moving_idx]
-            if moving_obj.stack_idx == self.ref_img_idx:
-                continue
 
+        # All images are aligned directly to the reference, so each pair is independent
+        moving_idx_list = [i for i in range(self.size) if self.non_rigid_obj_list[i].stack_idx != self.ref_img_idx]
+        n_workers = self.get_n_workers(len(moving_idx_list))
+        n_pair_workers = 1 if is_tiler else n_workers
+
+        pbar = tqdm(total=len(moving_idx_list), desc="Finding non-rigid transforms", unit="image")
+
+        def register_pair(moving_idx, reg_obj, executor):
+            moving_obj = self.non_rigid_obj_list[moving_idx]
             overlap_mask = None
 
-            nr_reg_params = self.update_img_params(non_rigid_reg_obj, non_rigid_reg_params, img_params, moving_name=moving_obj.name, fixed_name=ref_nr_obj.name, is_tiler=is_tiler)
+            nr_reg_params = self.update_img_params(reg_obj, non_rigid_reg_params, img_params, moving_name=moving_obj.name, fixed_name=ref_nr_obj.name, is_tiler=is_tiler)
 
             moving_obj.calc_deformation(ref_img,
-                                        non_rigid_reg_obj,
+                                        reg_obj,
                                         params=nr_reg_params,
-                                        mask=overlap_mask)
+                                        mask=overlap_mask,
+                                        executor=executor)
+            pbar.update(1)
+
+        self._run_in_parallel(register_pair, moving_idx_list, non_rigid_reg_obj,
+                              n_task_workers=n_pair_workers,
+                              n_workers=n_workers)
+        pbar.close()
 
     def register_groupwise(self, non_rigid_reg_class, non_rigid_reg_params=None):
         """Non-rigidly align images as a group
@@ -1080,7 +1227,8 @@ def register_images(src, non_rigid_reg_class=non_rigid_registrars.OpticalFlowWar
                     non_rigid_reg_params=None, dst_dir=None,
                     reference_img_f=None, moving_to_fixed_xy=None,
                     mask=None, name=None, align_to_reference=False,
-                    img_params=None, compose_transforms=True, qt_emitter=None):
+                    img_params=None, compose_transforms=True, qt_emitter=None,
+                    n_workers=None):
     """
     Parameters
     ----------
@@ -1169,7 +1317,8 @@ def register_images(src, non_rigid_reg_class=non_rigid_registrars.OpticalFlowWar
                                      moving_to_fixed_xy=moving_to_fixed_xy,
                                      mask=mask, name=name,
                                      align_to_reference=align_to_reference,
-                                     compose_transforms=compose_transforms)
+                                     compose_transforms=compose_transforms,
+                                     n_workers=n_workers)
 
     nr_reg.register(non_rigid_reg_class, non_rigid_reg_params, img_params=img_params)
 
