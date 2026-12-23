@@ -162,7 +162,9 @@ def main():
     result = {
         "label": args.label,
         "src": args.slidescore_images and f"slidescore study {args.slidescore_study} images {args.slidescore_images}" or args.src,
-        "valis_kwargs": extra,
+        "valis_kwargs": {k: (v if isinstance(v, (str, int, float, bool, list, dict, type(None))) else repr(v))
+                         for k, v in extra.items()},
+        "non_rigid": args.non_rigid,
         "reader": args.reader,
         "import_s": round(import_s, 2),
         "total_s": round(total, 2),
