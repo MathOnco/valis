@@ -43,6 +43,10 @@ FINALIZING_MSG = "Finalizing"
 msg_list = [DENOISE_MSG, FEATURE_MSG, MATCHING_MSG, TRANSFORM_MSG, FINALIZING_MSG, OPTIMIZING_MSG]
 DENOISE_MSG, FEATURE_MSG, MATCHING_MSG, TRANSFORM_MSG, FINALIZING_MSG, OPTIMIZING_MSG = valtils.pad_strings(msg_list)
 
+# In `SerialRigidRegistrar.rematch`, pairs with fewer filtered matches than this after
+# rotating the moving image are also matched without rotation (see there)
+DEFAULT_MIN_REMATCH_MATCHES = 50
+
 # Max number of threads used to run independent feature detection / matching jobs
 # (e.g. one per image or image pair) concurrently. None = one per job, capped by the
 # number of available CPUs. 1 = serial (original behaviour).
@@ -880,6 +884,7 @@ class SerialRigidRegistrar(object):
         # each estimate depends on the rotation of the image it is aligned to).
         rot_M = {ref_idx: np.eye(3)}
         rot_imgs = {ref_idx: ref_img}
+        og_imgs = {ref_idx: ref_img}  # unrotated detection images, for the fallback below
         for moving_idx, fixed_idx in self.iter_order:
             img_obj = self.img_obj_list[moving_idx]
             prev_img_obj = self.img_obj_list[fixed_idx]
@@ -927,6 +932,7 @@ class SerialRigidRegistrar(object):
 
             rot_M[moving_idx] = M
             rot_imgs[moving_idx] = rotated_img
+            og_imgs[moving_idx] = detect_img
 
         # Step 2: detect features once per (rotated) image, in parallel.
         # Step 3: match each (fixed, moving) pair, in parallel.
@@ -947,6 +953,40 @@ class SerialRigidRegistrar(object):
         with _torch_thread_budget(len(self.iter_order)) as n_workers:
             match_res = _thread_map(_match_pair, list(self.iter_order), n_workers)
 
+        # Fallback: matching the rotated images relies on the initial matches. When
+        # those gave a wrong rotation/scale, few matches are found. Then also match
+        # the unrotated images and keep whichever gives more filtered matches.
+        pair_M = {pair: (rot_M[pair[0]], rot_M[pair[1]]) for pair in self.iter_order}
+        min_n = getattr(self, "min_rematch_matches", DEFAULT_MIN_REMATCH_MATCHES)
+        weak = [pair for pair, res in zip(self.iter_order, match_res) if res[1].n_matches < min_n]
+        if weak:
+            og_order = sorted({i for pair in weak for i in pair})
+            with _torch_thread_budget(len(og_order)) as n_workers:
+                og_res = _thread_map(lambda i: fd.detect_and_compute(og_imgs[i]), og_order, n_workers)
+            og_feats = dict(zip(og_order, og_res))
+
+            def _match_og_pair(pair):
+                moving_idx, fixed_idx = pair
+                prev_kp, prev_desc = og_feats[fixed_idx]
+                kp, desc = og_feats[moving_idx]
+                return matcher_obj.match_images(img1=og_imgs[fixed_idx], img2=og_imgs[moving_idx],
+                                                desc1=prev_desc, kp1_xy=prev_kp,
+                                                desc2=desc, kp2_xy=kp)
+
+            with _torch_thread_budget(len(weak)) as n_workers:
+                fb_res = _thread_map(_match_og_pair, weak, n_workers)
+            res_by_pair = dict(zip(self.iter_order, match_res))
+            for pair, fb in zip(weak, fb_res):
+                n_rot, n_og = res_by_pair[pair][1].n_matches, fb[1].n_matches
+                if n_og > n_rot:
+                    res_by_pair[pair] = fb
+                    pair_M[pair] = (np.eye(3), np.eye(3))
+                    moving_name = self.img_obj_list[pair[0]].name
+                    fixed_name = self.img_obj_list[pair[1]].name
+                    valtils.print_warning(f"Re-matching {moving_name} to {fixed_name} after rotating it gave {n_rot} matches; "
+                                          f"using {n_og} matches from the unrotated images instead.\n", None, rgb=Fore.YELLOW)
+            match_res = [res_by_pair[pair] for pair in self.iter_order]
+
         ref_kp, ref_desc = rot_feats[ref_idx]
         updated_kp = {ref_img_obj.name: ref_kp}
         updated_desc = {ref_img_obj.name: ref_desc}
@@ -954,11 +994,10 @@ class SerialRigidRegistrar(object):
         for (moving_idx, fixed_idx), res in zip(self.iter_order, match_res):
             img_obj = self.img_obj_list[moving_idx]
             prev_img_obj = self.img_obj_list[fixed_idx]
-            M = rot_M[moving_idx]
-            prev_M = rot_M[fixed_idx]
             rot_kp, rot_desc = rot_feats[moving_idx]
-
-            kp_in_og = warp_tools.warp_xy(rot_kp, np.linalg.inv(M))
+            kp_in_og = warp_tools.warp_xy(rot_kp, np.linalg.inv(rot_M[moving_idx]))
+            # Frames the matched keypoints are in (identity if the fallback was used)
+            M, prev_M = pair_M[(moving_idx, fixed_idx)]
 
             updated_kp[img_obj.name] = kp_in_og
             updated_desc[img_obj.name] = rot_desc
