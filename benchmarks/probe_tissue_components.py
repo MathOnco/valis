@@ -22,8 +22,9 @@ def main():
     t0 = time.perf_counter()
     res = tissue_components.find_shared_tissue_masks(reg, procs, params)
     dt = time.perf_counter() - t0
-    print(json.dumps({"time_s": round(dt, 2), "changed": sorted(res),
-                      "summary": getattr(reg, "tissue_components_summary", {})}))
+    summ = {k: {kk: vv for kk, vv in v.items() if kk != "links"} for k, v in getattr(reg, "tissue_components_summary", {}).items()}
+    print(json.dumps({"time_s": round(dt, 2), "changed": sorted(k for k, v in res.items() if v[1] is not None),
+                      "summary": summ}))
     try:
         registration.kill_jvm()
     except Exception:

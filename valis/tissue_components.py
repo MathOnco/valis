@@ -47,7 +47,9 @@ DEFAULT_PARAMS = {
     "min_edge": 5,            # minimum inlier matches linking two components
     "max_models": 3,
     "land_frac": 0.5,         # min fraction of a warped component that must land on tissue
-    "detector": "vgg",        # "vgg" (BRISK+VGG, as VALIS' sorting matcher) or "sift"
+    "detector": "sift",       # "sift" or "vgg" (BRISK+VGG, as VALIS' sorting matcher; ~3x slower, not better here)
+    "tie_area_ratio": 0.67,   # among clusters spanning equally many slides, drop those whose mean area share
+                              # is below this fraction of the largest one
 }
 
 
@@ -165,7 +167,7 @@ def find_shared_components(slides, params=None):
     info = {}
     for nm in names:
         img, region = slides[nm]
-        m = _fine_tissue_mask(img, region)
+        m = _fine_tissue_mask(img, None)
         lab, n = _components(m, prm["merge_frac"], prm["min_comp_frac"])
         info[nm] = {"labels": lab, "n": n, "tissue": m, "keep": set(range(1, n + 1))}
 
@@ -201,8 +203,11 @@ def find_shared_components(slides, params=None):
                 links = set()
                 for (p, q), cnt in zip(pairs, counts):
                     if cnt >= prm["min_edge"]:
-                        uf.union((a, int(p)), (b, int(q)))
                         links.add((int(p), int(q)))
+                # one model == one rigid body: everything it links moves together (e.g. biopsy fragments)
+                body = [(a, p) for p, _ in links] + [(b, q) for _, q in links]
+                for nd in body[1:]:
+                    uf.union(body[0], nd)
                 pm.append((M, links))
             pair_models[(a, b)] = pm
 
@@ -214,7 +219,16 @@ def find_shared_components(slides, params=None):
     max_span = max(span.values())
     if max_span < 2:
         return {}
-    kept_nodes = set().union(*[mem for r, mem in clusters.items() if span[r] == max_span])
+    top = [r for r in clusters if span[r] == max_span]
+    if len(top) > 1:
+        # Several independently moving bodies seen on equally many slides (e.g. similar controls on all
+        # IHCs, main tissue not matched on one slide). Prefer the one covering more of each slide's tissue.
+        tot = {nm: float((info[nm]["labels"] > 0).sum()) + 1 for nm in names}
+        def share(r):
+            return np.mean([float((info[nm]["labels"] == c).sum()) / tot[nm] for nm, c in clusters[r]])
+        best = max(share(r) for r in top)
+        top = [r for r in top if share(r) >= prm["tie_area_ratio"] * best]
+    kept_nodes = set().union(*[clusters[r] for r in top])
     for nm in names:
         info[nm]["comp_span"] = {c: span[uf.find((nm, c))] for c in range(1, info[nm]["n"] + 1)}
         info[nm]["pair_links"] = {f"{a}-{b}": [sorted(l) for _, l in pm] for (a, b), pm in pair_models.items() if nm == a}
@@ -294,8 +308,11 @@ def find_shared_tissue_masks(valis_obj, processor_dict, params=None):
     -------
     keep_masks : dict
         slide name -> (mask for ``get_roi_for_processing`` at ``Slide.image`` shape,
-        keep region uint8 at ``Slide.image`` shape). Only slides where something
-        was dropped are included, so an empty dict means "no change".
+        keep region uint8 at ``Slide.image`` shape, or None if unchanged).
+        For changed slides the mask is the union of padded bounding boxes of the kept
+        pieces (VALIS' default brightfield masks are bounding boxes too). Unchanged
+        slides get the processor mask that was computed anyway, so it is not recomputed.
+        An empty dict means "no change".
     """
     from . import slide_tools
 
@@ -330,15 +347,21 @@ def find_shared_tissue_masks(valis_obj, processor_dict, params=None):
         dropped = sorted(set(range(1, d["n"] + 1)) - d["keep"])
         summary[nm] = {"n_components": d["n"], "kept": sorted(d["keep"]), "dropped": dropped,
                        "span": d.get("comp_span"), "links": d.get("pair_links")}
-        if not dropped:
+        # only act if a dropped piece is actually inside the mask VALIS would use
+        pm_ = proc_masks[nm] > 0
+        relevant = [c for c in dropped if pm_[d["labels"] == c].mean() > 0.1]
+        summary[nm]["dropped_in_mask"] = relevant
+        if not relevant:
             continue
         region = _keep_region(d)
-        mask = ((proc_masks[nm] > 0) & (region > 0)).astype(np.uint8) * 255
-        if mask.max() == 0:
+        if region.max() == 0:
             continue
-        out[nm] = (mask, region)
+        out[nm] = (region, region)
     valis_obj.tissue_components_summary = summary
     if out:
+        for nm in proc_masks:
+            if nm not in out:
+                out[nm] = (proc_masks[nm], None)
         print(f"Dropping unmatched tissue (e.g. control tissue) in: {sorted(out)}")
         _save_debug(valis_obj, info)
     return out
@@ -346,7 +369,7 @@ def find_shared_tissue_masks(valis_obj, processor_dict, params=None):
 
 def apply_keep_region(mask, keep):
     """Restrict a mask (any size) to the keep region found at thumbnail size."""
-    if keep is None:
+    if keep is None or keep[1] is None:
         return mask
     region = keep[1]
     if region.shape[:2] != mask.shape[:2]:
