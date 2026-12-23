@@ -85,6 +85,9 @@ def main():
                    help="SlideScore server URL (default: $SLIDESCORE_HOST)")
     p.add_argument("--slidescore-key-file", default=os.environ.get("SLIDESCORE_KEY_FILE"),
                    help="file containing the SlideScore API key (default: $SLIDESCORE_KEY_FILE)")
+    p.add_argument("--non-rigid", default=None,
+                   help="non-rigid registrar: deepflow[:flow_scale] or dis[:preset[:flow_scale]], "
+                        "e.g. deepflow:0.5 or dis:medium")
     p.add_argument("--reader", default=None, help="force a slide_io reader class, e.g. BioFormatsSlideReader")
     args = p.parse_args()
     if args.slidescore_images and not (args.slidescore_host and args.slidescore_key_file):
@@ -101,6 +104,17 @@ def main():
     instrument()
 
     extra = json.loads(args.valis_kwargs)
+    if args.non_rigid:
+        from valis import non_rigid_registrars
+        kind, *opts = args.non_rigid.split(":")
+        if kind == "deepflow":
+            nr = non_rigid_registrars.OpticalFlowWarper(flow_scale=float(opts[0]) if opts else 1.0)
+        elif kind == "dis":
+            nr = non_rigid_registrars.DISOpticalFlowWarper(preset=opts[0] if opts else "medium",
+                                                           flow_scale=float(opts[1]) if len(opts) > 1 else 1.0)
+        else:
+            p.error(f"unknown --non-rigid {args.non_rigid}")
+        extra["non_rigid_registrar_cls"] = nr
     prof = cProfile.Profile() if args.profile else None
     t0 = time.perf_counter()
     if prof:

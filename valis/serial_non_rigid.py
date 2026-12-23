@@ -395,9 +395,9 @@ class NonRigidZImage(object):
             then all non-zero pixels in images will be used to create the mask.
 
         executor : concurrent.futures.Executor, optional
-            If provided, the inverse displacement field (`fwd_dxdy`) and
-            `warped_grid` are calculated in the background using this executor.
-            Call `wait_for_deformation` before using them.
+            If provided, the inverse displacement field (`fwd_dxdy`) is
+            calculated in the background using this executor.
+            Call `wait_for_deformation` before using it.
 
         """
 
@@ -505,12 +505,8 @@ class NonRigidZImage(object):
             self.fwd_dxdy = warp_tools.get_inverse_field(self.bk_dxdy)
         else:
             # Inverse isn't needed by the next pair in the chain, so it
-            # (and the grid image) are calculated in the background
+            # is calculated in the background
             self._pending = executor.submit(self._finish_deformation)
-
-        if executor is None and not self.is_vips:
-            # If dxdy is a pyvips.Image, it's likely the displacement is too large to draw
-            self.warped_grid = viz.color_displacement_grid(*self.bk_dxdy)
 
         self.registered_img = warp_tools.warp_img(self.image,
                                                   bk_dxdy=self.bk_dxdy,
@@ -524,9 +520,28 @@ class NonRigidZImage(object):
         if self.fwd_dxdy is None:
             self.fwd_dxdy = warp_tools.get_inverse_field(self.bk_dxdy)
 
-        if not self.is_vips:
-            # If dxdy is a pyvips.Image, it's likely the displacement is too large to draw
-            self.warped_grid = viz.color_displacement_grid(*self.bk_dxdy)
+    @property
+    def warped_grid(self):
+        """Image of a regular grid deformed by `bk_dxdy`, drawn on first access.
+
+        Only used for visualisation, so it is not computed during registration.
+        None if there is no displacement yet or it is a pyvips.Image (likely too
+        large to draw).
+        """
+        cached = self.__dict__.get("_warped_grid")
+        bk_dxdy = self.__dict__.get("bk_dxdy")
+        if cached is not None and cached[0] is bk_dxdy:
+            return cached[1]
+        if bk_dxdy is None or isinstance(bk_dxdy, pyvips.Image):
+            # Registrars pickled before this was lazy stored the grid directly
+            return self.__dict__.get("warped_grid")
+        grid = viz.color_displacement_grid(*bk_dxdy)
+        self._warped_grid = (bk_dxdy, grid)
+        return grid
+
+    @warped_grid.setter
+    def warped_grid(self, value):
+        self._warped_grid = None if value is None else (self.__dict__.get("bk_dxdy"), value)
 
     def wait_for_deformation(self):
         """Block until background calculations started by `calc_deformation` finish
@@ -539,6 +554,7 @@ class NonRigidZImage(object):
     def __getstate__(self):
         state = self.__dict__.copy()
         state.pop("_pending", None)
+        state.pop("_warped_grid", None)  # redrawn on demand
         return state
 
 
@@ -823,7 +839,6 @@ class SerialNonRigidRegistrar(object):
                 if not nr_obj.is_vips:
                     nr_obj.bk_dxdy = [zero_displacement, zero_displacement]
                     nr_obj.fwd_dxdy = [zero_displacement, zero_displacement]
-                    nr_obj.warped_grid = viz.color_displacement_grid(*nr_obj.bk_dxdy)
                 else:
                     nr_obj.bk_dxdy = pyvips.Image.black(nr_obj.shape[1], nr_obj.shape[0], bands=2)
                     nr_obj.fwd_dxdy = pyvips.Image.black(nr_obj.shape[1], nr_obj.shape[0], bands=2)
@@ -1099,7 +1114,6 @@ class SerialNonRigidRegistrar(object):
         for i, nr_img_obj in tqdm(enumerate(self.non_rigid_obj_list), desc="Aligning images", unit="annotation"):
             nr_img_obj.registered_img = warped_imgs[i]
             nr_img_obj.bk_dxdy = backward_deformations[i]
-            nr_img_obj.warped_grid = viz.color_displacement_grid(*nr_img_obj.bk_dxdy)
             nr_img_obj.fwd_dxdy = warp_tools.get_inverse_field(nr_img_obj.bk_dxdy)
 
     def register(self, non_rigid_reg_class, non_rigid_reg_params, img_params=None):
