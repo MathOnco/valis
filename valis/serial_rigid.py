@@ -989,8 +989,21 @@ class SerialRigidRegistrar(object):
                 updated_matches21[img_obj.name][prev_img_obj.name] = match_info21
 
         def _estimate_error(kp1, kp2):
+            # Degenerate matches (too few, non-finite, or SVD not converging) count
+            # as infinitely bad instead of crashing the registration
+            kp1 = np.asarray(kp1, dtype=float)
+            kp2 = np.asarray(kp2, dtype=float)
+            finite = np.all(np.isfinite(kp1), axis=1) & np.all(np.isfinite(kp2), axis=1)
+            kp1, kp2 = kp1[finite], kp2[finite]
+            if len(kp1) < 3:
+                return np.inf
             error_estimator = transform.SimilarityTransform()
-            error_estimator.estimate(kp1, kp2)
+            try:
+                ok = error_estimator.estimate(kp1, kp2)
+            except np.linalg.LinAlgError:
+                return np.inf
+            if ok is False or not np.all(np.isfinite(error_estimator.params)):
+                return np.inf
             warped_1 = error_estimator(kp1)
             estimated_d = np.mean(warp_tools.calc_d(warped_1, kp2))
 
@@ -1021,6 +1034,9 @@ class SerialRigidRegistrar(object):
 
             lower_d = new_d < old_d
             more_matches = n_new_matches > n_old_matches
+            if not np.isfinite(new_d):
+                # Unusable new matches: keep the old ones
+                lower_d = more_matches = False
 
             msg_clr = Fore.YELLOW
             comparision = "mixed"
