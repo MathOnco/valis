@@ -845,7 +845,17 @@ def _unique_rgb_uint8(rgb):
     """Return (unique_rgb (N, 3) uint8, inverse index) for a uint8 RGB array."""
     flat = rgb.reshape(-1, 3)
     codes = (flat[:, 0].astype(np.uint32) << 16) | (flat[:, 1].astype(np.uint32) << 8) | flat[:, 2].astype(np.uint32)
-    uniq, inv = np.unique(codes, return_inverse=True)
+    if codes.shape[0] >= 2**18:
+        # Faster than sorting for large images: mark present colours in a 2^24 table
+        present = np.zeros(2**24, dtype=bool)
+        present[codes] = True
+        uniq = np.flatnonzero(present).astype(np.uint32)
+        del present
+        lut = np.empty(2**24, dtype=np.int32)
+        lut[uniq] = np.arange(uniq.shape[0], dtype=np.int32)
+        inv = lut[codes]
+    else:
+        uniq, inv = np.unique(codes, return_inverse=True)
     uniq_rgb = np.empty((uniq.shape[0], 3), dtype=np.uint8)
     uniq_rgb[:, 0] = uniq >> 16
     uniq_rgb[:, 1] = (uniq >> 8) & 255
