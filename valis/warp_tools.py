@@ -2079,6 +2079,20 @@ def _eval_displacement_spline(dx, dy, qr, qc, shape_rc):
     if n_pts == 0 or small_field or dx.shape[0] != n_r or dx.shape[1] != n_c:
         return _fit_eval_spline_window(dx, dy, 0, n_r, 0, n_c, (n_r, n_c), qr, qc)
 
+    # fitpack returns NaN for a NaN query coordinate. Such points come e.g. from
+    # degenerate pyramid levels (0 px wide) and used to force a full-field fit,
+    # which takes ~20 s on a large field; evaluate only the other points.
+    qr = np.asarray(qr, dtype=float)
+    qc = np.asarray(qc, dtype=float)
+    nan_pts = np.isnan(qr) | np.isnan(qc)
+    if np.any(nan_pts):
+        out_dx = np.full(n_pts, np.nan)
+        out_dy = np.full(n_pts, np.nan)
+        ok = ~nan_pts
+        if np.any(ok):
+            out_dx[ok], out_dy[ok] = _eval_displacement_spline(dx, dy, qr[ok], qc[ok], shape_rc)
+        return out_dx, out_dy
+
     # Points outside the bbox are clamped by fitpack, so bin the clamped positions
     n_tr = int(np.ceil(n_r/tile))
     n_tc = int(np.ceil(n_c/tile))
