@@ -837,8 +837,36 @@ def deconvolution_he(img: np.array, normalized_concentrations: np.array, stain: 
     return out
 
 
+# Images with at least this many pixels are converted via their unique colors
+RGB2JAB_UNIQUE_MIN_PX = 4096
+
+
+def _unique_rgb_uint8(rgb):
+    """Return (unique_rgb (N, 3) uint8, inverse index) for a uint8 RGB array."""
+    flat = rgb.reshape(-1, 3)
+    codes = (flat[:, 0].astype(np.uint32) << 16) | (flat[:, 1].astype(np.uint32) << 8) | flat[:, 2].astype(np.uint32)
+    uniq, inv = np.unique(codes, return_inverse=True)
+    uniq_rgb = np.empty((uniq.shape[0], 3), dtype=np.uint8)
+    uniq_rgb[:, 0] = uniq >> 16
+    uniq_rgb[:, 1] = (uniq >> 8) & 255
+    uniq_rgb[:, 2] = uniq & 255
+
+    return uniq_rgb, inv.reshape(-1)
+
+
 def rgb2jab(rgb, cspace='CAM16UCS'):
     eps = np.finfo("float").eps
+    rgb = np.asarray(rgb)
+    if rgb.dtype == np.uint8 and rgb.ndim >= 2 and rgb.shape[-1] == 3 and rgb.size >= 3*RGB2JAB_UNIQUE_MIN_PX:
+        # Colour conversion is per-pixel, so only convert each unique colour once.
+        # 8-bit images typically have far fewer unique colours than pixels.
+        uniq_rgb, inv = _unique_rgb_uint8(rgb)
+        uniq_rgb01 = uniq_rgb/255.0
+        with colour.utilities.suppress_warnings(colour_usage_warnings=True):
+            uniq_jab = colour.convert(uniq_rgb01+eps, 'sRGB', cspace)
+
+        return uniq_jab[inv].reshape(rgb.shape)
+
     rgb01 = rgb255_to_rgb1(rgb)
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
         jab = colour.convert(rgb01+eps, 'sRGB', cspace)
@@ -1667,8 +1695,8 @@ def remove_regular_shapes(mask, irreg_thresh=0.05):
 
 def entropy_mask(img, cspace="Hunter LAB", irreg_thresh=0.0, rel_min_size=0.2):
     # Detect and mask out backround (brightest and least colorful)
-    mean_rgb, color_mask, filtered_label_counts, color_clusterer = find_dominant_colors(img, cspace=cspace, return_xy_clusterer=True)
     to_cluster_jab = rgb2jab(img, cspace=cspace)
+    mean_rgb, color_mask, filtered_label_counts, color_clusterer = find_dominant_colors(img, cspace=cspace, return_xy_clusterer=True, jab_img=to_cluster_jab)
     xy = to_cluster_jab[..., 1:].reshape((-1, 2))
     clustered_xy_idx = color_clusterer.predict(xy)
 
@@ -1887,7 +1915,7 @@ def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0
 
 
 
-def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0001, n_bins=50, max_colors=5, n_colors=None, cluster_estimation="unimodal", return_xy_clusterer=False):
+def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0001, n_bins=50, max_colors=5, n_colors=None, cluster_estimation="unimodal", return_xy_clusterer=False, jab_img=None):
     """ Find most common colors in the image
 
     Initial colors are detected by converting the image to `cspace`, and then binning the A and B channels.
@@ -1939,9 +1967,13 @@ def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0
     filtered_label_counts : np.ndarray
         Count of each color in the image
 
+    jab_img : np.ndarray, optional
+        `img` already converted to `cspace` with `rgb2jab`. Avoids converting again.
+
     """
 
-    jab_img = rgb2jab(img, cspace=cspace)
+    if jab_img is None:
+        jab_img = rgb2jab(img, cspace=cspace)
     jch_img = colour.models.Jab_to_JCh(jab_img)
     if min_colorfulness == "auto":
         min_colorfulness = filters.threshold_otsu(jch_img[..., 1])
