@@ -59,6 +59,12 @@ def _fine_tissue_mask(processed, region_mask):
     blur = cv2.GaussianBlur(p, (5, 5), 0)
     vals = blur[region_mask > 0] if region_mask is not None and region_mask.any() else blur.ravel()
     t, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    try:
+        # lower of the 3-class thresholds: keeps faint tissue next to very dark (e.g. DAB) tissue
+        from skimage.filters import threshold_multiotsu
+        t = min(t, threshold_multiotsu(vals, classes=3)[0])
+    except Exception:
+        pass
     m = (blur > t).astype(np.uint8)
     if region_mask is not None:
         m[region_mask == 0] = 0
