@@ -173,6 +173,63 @@ def parallel_map(fxn, items, n_workers=None, desc=None, unit="image"):
     return results
 
 
+_WARMED_UP = False
+
+
+def warm_up_for_threads():
+    """Do once, on the calling thread, the first-time initialisation that the
+    parallel stages would otherwise trigger in several worker threads at once.
+
+    First-time imports, library loading and OpenMP/BLAS runtime setup inside
+    worker threads were behind rare process-wide deadlocks (see
+    `preprocessing._shared_threadpool_controller`). This imports the lazily
+    loaded modules and runs tiny versions of the colour, sklearn, OpenCV and
+    libvips calls used later. It uses its own random states, so results are
+    unchanged, and any failure here is ignored.
+    """
+    global _WARMED_UP
+    if _WARMED_UP:
+        return
+    _WARMED_UP = True
+
+    import importlib
+    import warnings
+
+    def _try(fxn):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                fxn()
+        except Exception:
+            pass
+
+    for m in ("filters", "exposure", "restoration", "transform", "measure",
+              "morphology", "feature", "color", "util", "draw", "segmentation"):
+        _try(lambda m=m: importlib.import_module("skimage." + m))
+
+    px = np.full((1, 1, 3), 0.5)
+    for cspace in ("CAM16UCS", "JzAzBz", "Hunter Lab", "Hunter LAB", "IHLS"):
+        _try(lambda c=cspace: valtils.colour_convert(valtils.colour_convert(px, "sRGB", c), c, "sRGB"))
+    _try(lambda: valtils.Jab_to_JCh(px))
+    _try(lambda: valtils.RGB_to_IHLS(px))
+
+    def _sklearn():
+        from sklearn import cluster
+        xy = np.random.RandomState(0).rand(32, 2)
+        with preprocessing._single_thread_blas_omp():
+            cluster.KMeans(n_clusters=2, n_init=1, random_state=0).fit(xy)
+        cluster.MiniBatchKMeans(n_clusters=2, n_init=1, random_state=0).fit(xy)
+    _try(_sklearn)
+
+    def _cv2_vips():
+        z = np.zeros((64, 64), np.uint8)
+        cv2.GaussianBlur(z, (5, 5), 0)
+        cv2.resize(z, (32, 32))
+        cv2.imdecode(cv2.imencode(".jpg", z)[1], cv2.IMREAD_COLOR)
+        warp_tools.numpy2vips(z).resize(0.5).write_to_buffer(".png")
+    _try(_cv2_vips)
+
+
 def init_jvm(jar=None, mem_gb=10):
     """Initialize JVM for BioFormats
     """
@@ -4893,6 +4950,7 @@ class Valis(object):
         """
 
         self.start_time = time()
+        warm_up_for_threads()
         try:
             print("\n==== Converting images\n")
             self.convert_imgs(series=self.series, reader_cls=reader_cls, reader_dict=reader_dict)

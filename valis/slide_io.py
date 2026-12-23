@@ -4212,6 +4212,13 @@ def warp_and_save_slide(src_f, dst_f, transformation_src_shape_rc, transformatio
                   tile_wh=tile_wh, compression=compression, Q=Q, pyramid=pyramid)
 
 
+def _libvips_older_than(major, minor, micro):
+    try:
+        return (pyvips.version(0), pyvips.version(1), pyvips.version(2)) < (major, minor, micro)
+    except Exception:
+        return False
+
+
 def save_ome_tiff(img, dst_f, ome_xml=None, tile_wh=512, compression=DEFAULT_COMPRESSION, Q=100, pyramid=True):
     """Save an image in the ome.tiff format using pyvips
 
@@ -4361,10 +4368,16 @@ def save_ome_tiff(img, dst_f, ome_xml=None, tile_wh=512, compression=DEFAULT_COM
     lossless = Q == 100
     rgbjpeg = compression in ["jp2k", "jpeg"] and img.interpretation in VIPS_RGB_FORMATS
     subifd = pyramid # a pyramid will still be created if subifd = True and pyramid = False
+    extra_kwargs = {}
+    if pyramid and str(compression).lower() in ("deflate", "lzw") and _libvips_older_than(8, 15, 2):
+        # libvips < 8.15.2 writes the lower pyramid levels of deflate/lzw TIFFs
+        # with a broken horizontal predictor: they read back dark (e.g. mean 202
+        # -> 125). Saving without the predictor gives correct levels.
+        extra_kwargs["predictor"] = "none"
     img.tiffsave(dst_f, compression=compression, tile=tile,
                  tile_width=tile_wh, tile_height=tile_wh,
                  pyramid=pyramid, subifd=subifd, bigtiff=True,
-                 lossless=lossless, Q=Q, rgbjpeg=rgbjpeg)
+                 lossless=lossless, Q=Q, rgbjpeg=rgbjpeg, **extra_kwargs)
 
     # Print total time to completion #
     toc = time.time()
