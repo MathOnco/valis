@@ -2043,9 +2043,24 @@ def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0
 
 
 
-# Found once at import: scanning the loaded libraries from several threads at
-# once (as threadpool_limits does on every call) can deadlock in dl_iterate_phdr.
-_THREADPOOL_CONTROLLER = ThreadpoolController()
+def _shared_threadpool_controller():
+    """Create sklearn's global threadpool controller now and reuse it.
+
+    Building a ThreadpoolController scans the loaded libraries with
+    dl_iterate_phdr, which holds the loader lock. sklearn builds its own lazily
+    on the first KMeans fit; when that happens in an image worker while other
+    workers are loading libraries (e.g. colour's lazy imports), the process
+    deadlocks. Doing it once at import, before any worker threads exist, avoids
+    that for both sklearn's internal limits and ours.
+    """
+    try:
+        from sklearn.utils import parallel as sk_parallel
+        return sk_parallel._get_threadpool_controller()
+    except (ImportError, AttributeError):
+        return ThreadpoolController()
+
+
+_THREADPOOL_CONTROLLER = _shared_threadpool_controller()
 
 
 def _single_thread_blas_omp():
