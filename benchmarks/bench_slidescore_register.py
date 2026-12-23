@@ -22,6 +22,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slidescore_mock as sm  # noqa: E402
 import bench_register as br  # noqa: E402
 
+try:  # production libvips has no OpenSlide loader; match it
+    import pyvips
+    pyvips.operation_block_set("VipsForeignLoadOpenslide", True)
+except Exception:
+    pass
+
 
 def n_tiles(w, h, ts):
     return int(math.ceil(w / ts) * math.ceil(h / ts))
