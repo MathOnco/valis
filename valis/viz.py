@@ -14,6 +14,7 @@ import platform
 
 from . import warp_tools
 from . import slide_io
+from . import valtils
 # JzAzBz #
 DXDY_CSPACE = "JzAzBz"
 DXDY_CRANGE = (0, 0.025)
@@ -228,39 +229,28 @@ def get_grid(shape, grid_spacing, thickness=1):
         2, 1D arrays, which each element corresponding to a point in the grid
     """
 
+    # Vectorized version of nested loops. Points are returned in the same order
     all_rows = []
     all_cols = []
-    row_add_idx = 0
     for k in range(thickness):
-        for i in np.arange(grid_spacing - thickness, shape[0] + thickness, grid_spacing):
-            for j in np.arange(0, shape[1]):
-                if k%2 == 0:
-                    r = i + row_add_idx
-                elif k%2 != 0:
-                    r = i - row_add_idx
+        # Lines alternate above and below the grid line, moving further away
+        offset = (k + 1)//2 if k % 2 != 0 else k//2
+        sign = 1 if k % 2 == 0 else -1
+        r = np.arange(grid_spacing - thickness, shape[0] + thickness, grid_spacing) + sign*offset
+        r = r[(r >= 0) & (r < shape[0])]
+        all_rows.append(np.repeat(r, shape[1]))
+        all_cols.append(np.tile(np.arange(0, shape[1]), len(r)))
 
-                if r >= 0 and r < shape[0]:
-                    all_rows.append(r)
-                    all_cols.append(j)
-
-        if k % 2 == 0:
-            row_add_idx += 1
-
-    col_add_idx = 0
     for k in range(thickness):
-        for j in np.arange(grid_spacing - thickness, shape[1], grid_spacing):
-            for i in np.arange(0, shape[0]):
-                if k%2 == 0:
-                    c = j + col_add_idx
-                elif k%2 != 0:
-                    c = j - col_add_idx
+        offset = (k + 1)//2 if k % 2 != 0 else k//2
+        sign = 1 if k % 2 == 0 else -1
+        c = np.arange(grid_spacing - thickness, shape[1], grid_spacing) + sign*offset
+        c = c[(c >= 0) & (c < shape[1])]
+        all_rows.append(np.tile(np.arange(0, shape[0]), len(c)))
+        all_cols.append(np.repeat(c, shape[0]))
 
-                if c >= 0 and c < shape[1]:
-                    all_rows.append(i)
-                    all_cols.append(c)
-
-        if k % 2 == 0:
-            col_add_idx += 1
+    all_rows = np.concatenate(all_rows) if len(all_rows) > 0 else np.array([])
+    all_cols = np.concatenate(all_cols) if len(all_cols) > 0 else np.array([])
 
     return np.array(all_rows, dtype=uniTupleDtype), np.array(all_cols, dtype=uniTupleDtype)
 
@@ -287,7 +277,7 @@ def jzazbz_cmap(luminosity=0.012, colorfulness=0.02, max_h=260):
 
     jzazbz = np.dstack([j, a, b])
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        rgb = colour.convert(jzazbz, 'JzAzBz', 'sRGB')
+        rgb = valtils.colour_convert(jzazbz, 'JzAzBz', 'sRGB')
 
     rgb = np.clip(rgb, 0, 1)[0]
     if max_h != 360:
@@ -318,7 +308,7 @@ def cam16ucs_cmap(luminosity=0.8, colorfulness=0.5, max_h=300):
     eps = np.finfo("float").eps
     cam = np.dstack([j, a+eps, b+eps])
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        rgb = colour.convert(cam, 'CAM16UCS', 'sRGB')
+        rgb = valtils.colour_convert(cam, 'CAM16UCS', 'sRGB')
 
     rgb = np.clip(rgb, 0, 1)[0]
     if max_h != 360:
@@ -476,9 +466,9 @@ def get_n_colors(rgb, n):
 
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
         if 1 < rgb.max() <= 255 and np.issubdtype(rgb.dtype, np.integer):
-            cam = colour.convert(rgb/255, 'sRGB', 'CAM16UCS')
+            cam = valtils.colour_convert(rgb/255, 'sRGB', 'CAM16UCS')
         else:
-            cam = colour.convert(rgb, 'sRGB', 'CAM16UCS')
+            cam = valtils.colour_convert(rgb, 'sRGB', 'CAM16UCS')
 
     sq_D = distance.cdist(cam, cam)
     max_D = sq_D.max()
@@ -747,14 +737,14 @@ def color_multichannel(multichannel_img, marker_colors, rescale_channels=False, 
     eps = np.finfo("float").eps
     if not is_srgb:
         with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-            cspace_colors = colour.convert(srgb_01 + eps, 'sRGB', cspace)
+            cspace_colors = valtils.colour_convert(srgb_01 + eps, 'sRGB', cspace)
     else:
         cspace_colors = srgb_01
 
     blended_img = blend_colors(multichannel_img, cspace_colors, normalize_by)
     if not is_srgb:
         with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-            srgb_blended = colour.convert(blended_img + eps, cspace, 'sRGB') - 2*eps
+            srgb_blended = valtils.colour_convert(blended_img + eps, cspace, 'sRGB') - 2*eps
     else:
         srgb_blended = blended_img
 
@@ -801,7 +791,7 @@ def color_dxdy(dx, dy, c_range=DXDY_CRANGE, l_range=DXDY_LRANGE, cspace=DXDY_CSP
     if np.all(dx==0) and np.all(dy==0):
         # No displacements. Return grey image
         with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-            bg_rgb = colour.convert(np.dstack([l_range[0], 0, 0]), cspace, 'sRGB')*255
+            bg_rgb = valtils.colour_convert(np.dstack([l_range[0], 0, 0]), cspace, 'sRGB')*255
 
         displacement_rgb = np.full((*initial_shape, 3), bg_rgb).astype(np.uint8)
         return displacement_rgb
@@ -814,7 +804,7 @@ def color_dxdy(dx, dy, c_range=DXDY_CRANGE, l_range=DXDY_LRANGE, cspace=DXDY_CSP
     J = exposure.rescale_intensity(magnitude, in_range=(0, magnitude.max()), out_range=tuple(l_range))
 
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        rgb = colour.convert(np.dstack([J, A+eps, B+eps]), cspace, 'sRGB')
+        rgb = valtils.colour_convert(np.dstack([J, A+eps, B+eps]), cspace, 'sRGB')
 
     displacement_rgb = (255*np.clip(rgb, 0, 1)).astype(np.uint8).reshape((*initial_shape, 3))
 
@@ -925,7 +915,7 @@ def draw_displacement_vector_field(img, dxdy, spacing=25, brightness=0.7, cspace
 
     ab = colour.algebra.polar_to_cartesian(np.dstack([mag, angles]))
     jab = np.dstack([np.full_like(mag, brightness), ab])
-    rgb = (255*np.clip(colour.convert(jab, cspace, 'sRGB'), 0, 1)).astype(np.uint8).reshape((-1, 3))
+    rgb = (255*np.clip(valtils.colour_convert(jab, cspace, 'sRGB'), 0, 1)).astype(np.uint8).reshape((-1, 3))
 
     vector_img = img.copy()
     if vector_img.ndim == 2:

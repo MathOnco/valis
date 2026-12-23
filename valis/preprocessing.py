@@ -26,6 +26,12 @@ import einops
 
 from . import slide_io
 from . import warp_tools
+from . import valtils
+
+# Thread-safe wrappers around `colour`, see valtils.COLOUR_LOCK
+colour_convert = valtils.colour_convert
+Jab_to_JCh = valtils.Jab_to_JCh
+RGB_to_IHLS = valtils.RGB_to_IHLS
 
 # DEFAULT_COLOR_STD_C = 0.01 # jzazbz
 DEFAULT_COLOR_STD_C = 0.2 # cam16-ucs
@@ -649,9 +655,9 @@ def standardize_colorfulness(img, c=DEFAULT_COLOR_STD_C, h=0):
     eps = np.finfo("float").eps
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
         if 1 < img.max() <= 255 and np.issubdtype(img.dtype, np.integer):
-            cam = colour.convert(img/255 + eps, 'sRGB', 'CAM16UCS')
+            cam = colour_convert(img/255 + eps, 'sRGB', 'CAM16UCS')
         else:
-            cam = colour.convert(img + eps, 'sRGB', 'CAM16UCS')
+            cam = colour_convert(img + eps, 'sRGB', 'CAM16UCS')
 
     lum = cam[..., 0]
     cc = np.full_like(lum, c)
@@ -659,7 +665,7 @@ def standardize_colorfulness(img, c=DEFAULT_COLOR_STD_C, h=0):
     new_a, new_b = cc * np.cos(hc), cc * np.sin(hc)
     new_cam = np.dstack([lum, new_a+eps, new_b+eps])
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        rgb2 = colour.convert(new_cam, 'CAM16UCS', 'sRGB')
+        rgb2 = colour_convert(new_cam, 'CAM16UCS', 'sRGB')
         rgb2 -= eps
 
     rgb2 = (np.clip(rgb2, 0, 1)*255).astype(np.uint8)
@@ -686,9 +692,9 @@ def get_luminosity(img, **kwargs):
 
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
         if 1 < img.max() <= 255 and np.issubdtype(img.dtype, np.integer):
-            cam = colour.convert(img/255, 'sRGB', 'CAM16UCS')
+            cam = colour_convert(img/255, 'sRGB', 'CAM16UCS')
         else:
-            cam = colour.convert(img, 'sRGB', 'CAM16UCS')
+            cam = colour_convert(img, 'sRGB', 'CAM16UCS')
 
     lum = exposure.rescale_intensity(cam[..., 0], in_range=(0, 1), out_range=(0, 255))
 
@@ -714,9 +720,9 @@ def calc_background_color_dist(img, brightness_q=0.99, mask=None, cspace="CAM16U
     eps = np.finfo("float").eps
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
         if 1 < img.max() <= 255 and np.issubdtype(img.dtype, np.integer):
-            cam = colour.convert(img/255 + eps, 'sRGB', cspace)
+            cam = colour_convert(img/255 + eps, 'sRGB', cspace)
         else:
-            cam = colour.convert(img + eps, 'sRGB', cspace)
+            cam = colour_convert(img + eps, 'sRGB', cspace)
 
     if mask is None:
         brightest_thresh = np.quantile(cam[..., 0], brightness_q)
@@ -837,11 +843,49 @@ def deconvolution_he(img: np.array, normalized_concentrations: np.array, stain: 
     return out
 
 
+# Images with at least this many pixels are converted via their unique colors
+RGB2JAB_UNIQUE_MIN_PX = 4096
+
+
+def _unique_rgb_uint8(rgb):
+    """Return (unique_rgb (N, 3) uint8, inverse index) for a uint8 RGB array."""
+    flat = rgb.reshape(-1, 3)
+    codes = (flat[:, 0].astype(np.uint32) << 16) | (flat[:, 1].astype(np.uint32) << 8) | flat[:, 2].astype(np.uint32)
+    if codes.shape[0] >= 2**18:
+        # Faster than sorting for large images: mark present colours in a 2^24 table
+        present = np.zeros(2**24, dtype=bool)
+        present[codes] = True
+        uniq = np.flatnonzero(present).astype(np.uint32)
+        del present
+        lut = np.empty(2**24, dtype=np.int32)
+        lut[uniq] = np.arange(uniq.shape[0], dtype=np.int32)
+        inv = lut[codes]
+    else:
+        uniq, inv = np.unique(codes, return_inverse=True)
+    uniq_rgb = np.empty((uniq.shape[0], 3), dtype=np.uint8)
+    uniq_rgb[:, 0] = uniq >> 16
+    uniq_rgb[:, 1] = (uniq >> 8) & 255
+    uniq_rgb[:, 2] = uniq & 255
+
+    return uniq_rgb, inv.reshape(-1)
+
+
 def rgb2jab(rgb, cspace='CAM16UCS'):
     eps = np.finfo("float").eps
+    rgb = np.asarray(rgb)
+    if rgb.dtype == np.uint8 and rgb.ndim >= 2 and rgb.shape[-1] == 3 and rgb.size >= 3*RGB2JAB_UNIQUE_MIN_PX:
+        # Colour conversion is per-pixel, so only convert each unique colour once.
+        # 8-bit images typically have far fewer unique colours than pixels.
+        uniq_rgb, inv = _unique_rgb_uint8(rgb)
+        uniq_rgb01 = uniq_rgb/255.0
+        with colour.utilities.suppress_warnings(colour_usage_warnings=True):
+            uniq_jab = colour_convert(uniq_rgb01+eps, 'sRGB', cspace)
+
+        return uniq_jab[inv].reshape(rgb.shape)
+
     rgb01 = rgb255_to_rgb1(rgb)
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        jab = colour.convert(rgb01+eps, 'sRGB', cspace)
+        jab = colour_convert(rgb01+eps, 'sRGB', cspace)
 
     return jab
 
@@ -849,7 +893,7 @@ def rgb2jab(rgb, cspace='CAM16UCS'):
 def jab2rgb(jab, cspace='CAM16UCS'):
     eps = np.finfo("float").eps
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        rgb = colour.convert(jab+eps, cspace, 'sRGB')
+        rgb = colour_convert(jab+eps, cspace, 'sRGB')
 
     return rgb
 
@@ -866,7 +910,7 @@ def jch2rgb(jch, cspace="CAM16UCS", h_rotation=0):
     jab = np.dstack([jch[..., 0], a, b])
 
     with colour.utilities.suppress_warnings(colour_usage_warnings=True):
-        rgb = colour.convert(jab + eps, cspace, 'sRGB')
+        rgb = colour_convert(jab + eps, cspace, 'sRGB')
 
     rgb = np.clip(rgb, 0, 1)
     rgb = (255*rgb).astype(np.uint8)
@@ -876,7 +920,7 @@ def jch2rgb(jch, cspace="CAM16UCS", h_rotation=0):
 
 def rgb2jch(rgb, cspace='CAM16UCS', h_rotation=0):
     jab = rgb2jab(rgb, cspace)
-    jch = colour.models.Jab_to_JCh(jab)
+    jch = Jab_to_JCh(jab)
     jch[..., 2] += h_rotation
 
     above_360 = np.where(jch[..., 2] > 360)
@@ -1464,7 +1508,7 @@ def jc_dist(img, cspace="IHLS", p=99, metric="euclidean"):
     """
 
     if cspace.upper() == "IHLS":
-        hys = colour.models.RGB_to_IHLS(img) # Hue, luminance, saturation/colorfulness
+        hys = RGB_to_IHLS(img) # Hue, luminance, saturation/colorfulness
         j = hys[..., 1]
         c = hys[..., 2]
 
@@ -1667,13 +1711,13 @@ def remove_regular_shapes(mask, irreg_thresh=0.05):
 
 def entropy_mask(img, cspace="Hunter LAB", irreg_thresh=0.0, rel_min_size=0.2):
     # Detect and mask out backround (brightest and least colorful)
-    mean_rgb, color_mask, filtered_label_counts, color_clusterer = find_dominant_colors(img, cspace=cspace, return_xy_clusterer=True)
     to_cluster_jab = rgb2jab(img, cspace=cspace)
+    mean_rgb, color_mask, filtered_label_counts, color_clusterer = find_dominant_colors(img, cspace=cspace, return_xy_clusterer=True, jab_img=to_cluster_jab)
     xy = to_cluster_jab[..., 1:].reshape((-1, 2))
     clustered_xy_idx = color_clusterer.predict(xy)
 
     mean_jab = rgb2jab(mean_rgb, cspace)
-    mean_jch = colour.models.Jab_to_JCh(mean_jab)
+    mean_jch = Jab_to_JCh(mean_jab)
     bg_idx = np.lexsort([mean_jch[:, 1], -mean_jch[:, 0]])[0] # Last column sorted 1st. Returns ascending order
     bg_jab = mean_jab[bg_idx, :]
 
@@ -1839,7 +1883,7 @@ def separate_colors(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0.00
 
 def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0.0001, n_hue_bins=360, min_hue_dist=18, lamb=0):
     jab_img = rgb2jab(img, cspace=cspace)
-    jch_img = colour.models.Jab_to_JCh(jab_img)
+    jch_img = Jab_to_JCh(jab_img)
 
     if min_colorfulness == "auto":
         min_colorfulness = filters.threshold_otsu(jch_img[..., 1])
@@ -1868,7 +1912,7 @@ def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0
         bin_h_range = np.clip(bin_h_range, 0, 360)
         in_range_idx = np.where((h >= bin_h_range[0]) & (h < bin_h_range[1]))[0]
         in_range_mean_jab = np.mean(fg_jab[in_range_idx], axis=0)
-        in_range_mean_jc = colour.models.Jab_to_JCh(in_range_mean_jab)[0:2]
+        in_range_mean_jc = Jab_to_JCh(in_range_mean_jab)[0:2]
         in_range_mean_jch = np.hstack([in_range_mean_jc, h_peaks[i]])
 
         mean_jch[i] = in_range_mean_jch
@@ -1887,7 +1931,7 @@ def find_dominant_hues(img, cspace="JzAzBz", min_colorfulness=0.005, px_thresh=0
 
 
 
-def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0001, n_bins=50, max_colors=5, n_colors=None, cluster_estimation="unimodal", return_xy_clusterer=False):
+def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0001, n_bins=50, max_colors=5, n_colors=None, cluster_estimation="unimodal", return_xy_clusterer=False, jab_img=None):
     """ Find most common colors in the image
 
     Initial colors are detected by converting the image to `cspace`, and then binning the A and B channels.
@@ -1939,10 +1983,14 @@ def find_dominant_colors(img, cspace="JzAzBz", min_colorfulness=0, px_thresh=0.0
     filtered_label_counts : np.ndarray
         Count of each color in the image
 
+    jab_img : np.ndarray, optional
+        `img` already converted to `cspace` with `rgb2jab`. Avoids converting again.
+
     """
 
-    jab_img = rgb2jab(img, cspace=cspace)
-    jch_img = colour.models.Jab_to_JCh(jab_img)
+    if jab_img is None:
+        jab_img = rgb2jab(img, cspace=cspace)
+    jch_img = Jab_to_JCh(jab_img)
     if min_colorfulness == "auto":
         min_colorfulness = filters.threshold_otsu(jch_img[..., 1])
 

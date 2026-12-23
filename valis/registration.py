@@ -32,6 +32,8 @@ import cv2
 import matplotlib.pyplot as plt
 from colorama import Fore
 import jpype
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 from . import feature_matcher
 from . import serial_rigid
@@ -127,6 +129,48 @@ MEASURE_MSG = "Measuring error"
 SAVING_IMG_MSG = "Saving images"
 
 PROCESS_IMG_MSG, NORM_IMG_MSG, DENOISE_MSG = valtils.pad_strings([PROCESS_IMG_MSG, NORM_IMG_MSG, DENOISE_MSG])
+
+
+@contextmanager
+def _limit_inner_threads(n_workers):
+    """Limit OpenCV's thread pool while `n_workers` threads run concurrently,
+    to reduce oversubscription. OpenCV results do not depend on the thread count.
+
+    BLAS/OpenMP/torch thread counts are deliberately left unchanged: some results
+    (e.g. sklearn's KMeans used in `preprocessing.find_dominant_colors`) depend on
+    the number of OpenMP threads, so changing it would change the registration.
+    """
+    inner = max(1, valtils.get_ncpus_available() // max(1, n_workers))
+    prev_cv2 = cv2.getNumThreads()
+    cv2.setNumThreads(inner)
+    try:
+        yield inner
+    finally:
+        cv2.setNumThreads(prev_cv2)
+
+
+def parallel_map(fxn, items, n_workers=None, desc=None, unit="image"):
+    """Apply `fxn` to each item in `items` using a thread pool.
+
+    Results are returned in the same order as `items`, so outputs are deterministic.
+    Runs serially if `n_workers` <= 1 or there is only 1 item.
+    """
+    items = list(items)
+    if n_workers is None:
+        n_workers = valtils.get_ncpus_available()
+    n_workers = min(int(n_workers), len(items))
+    if n_workers <= 1:
+        to_iter = items if desc is None else tqdm.tqdm(items, desc=desc, unit=unit)
+        return [fxn(x) for x in to_iter]
+
+    with _limit_inner_threads(n_workers):
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            results = executor.map(fxn, items)
+            if desc is not None:
+                results = tqdm.tqdm(results, total=len(items), desc=desc, unit=unit)
+            results = list(results)
+
+    return results
 
 
 def init_jvm(jar=None, mem_gb=10):
@@ -628,7 +672,7 @@ class Slide(object):
             # RGB. Get brightest pixel
             mean_rgb, color_mask, filtered_label_counts, color_clusterer = preprocessing.find_dominant_colors(self.image, cspace=cspace, return_xy_clusterer=True)
             mean_jab = preprocessing.rgb2jab(mean_rgb, cspace=cspace)
-            mean_jch = colour.models.Jab_to_JCh(mean_jab)
+            mean_jch = preprocessing.Jab_to_JCh(mean_jab)
 
             # Find highest luminosity (L) and lowest colorfulness
             bg_idx = np.lexsort([mean_jch[:, 1], -mean_jch[:, 0]])[0] # Last column sorted 1st. Returns ascending order
@@ -1789,7 +1833,9 @@ class Valis(object):
                  norm_method=DEFAULT_NORM_METHOD,
                  micro_rigid_registrar_cls=None,
                  micro_rigid_registrar_params={},
-                 qt_emitter=None):
+                 qt_emitter=None,
+                 n_workers=None,
+                 save_debug_imgs=True):
 
         """
         src_dir: str
@@ -2006,6 +2052,18 @@ class Valis(object):
         qt_emitter : PySide2.QtCore.Signal, optional
             Used to emit signals that update the GUI's progress bars
 
+        n_workers : int, optional
+            Number of threads used to process slides in parallel (reading,
+            processing, warping, saving thumbnails, measuring error).
+            If None, the number of available CPUs is used. Set to 1 to
+            process slides one at a time.
+
+        save_debug_imgs : bool, optional
+            If `True` (default), save thumbnails used to inspect the registration
+            (mask outlines, overlap images, registered thumbnails, deformation grids).
+            Setting to `False` skips these, which saves some time. Processed images
+            and registration results are unaffected.
+
         """
 
         # Get name, based on src directory
@@ -2179,6 +2237,15 @@ class Valis(object):
         self.error_df = None
 
         self._empty_slides = {}
+
+        if n_workers is None:
+            n_workers = valtils.get_ncpus_available()
+        self.n_workers = max(1, int(n_workers))
+        self.save_debug_imgs = save_debug_imgs
+
+    def _map_slides(self, fxn, items, desc=None, unit="image"):
+        """Apply `fxn` to each of `items` in parallel, returning results in order"""
+        return parallel_map(fxn, items, n_workers=getattr(self, "n_workers", 1), desc=desc, unit=unit)
 
     def __repr__(self):
         repr_str = (f'<{self.__class__.__name__}, name = {self.name}>'
@@ -2554,7 +2621,9 @@ class Valis(object):
                                                         series=series)
         img_types = []
         self.size = 0
-        for f in tqdm.tqdm(self.original_img_list, desc=CONVERT_MSG, unit="image"):
+
+        def _convert_one(f):
+            # Read slide. Run in parallel, as reading may be I/O or network bound
             slide_name = valtils.get_name(f)
             reader = named_reader_dict[slide_name]
             slide_dims = reader.metadata.slide_dimensions
@@ -2596,6 +2665,10 @@ class Valis(object):
                 slide_obj.resolution = np.mean(self.resolution_xyu[0:2])
                 slide_obj.units = self.resolution_xyu[2]
 
+            return slide_obj
+
+        slide_obj_list = self._map_slides(_convert_one, self.original_img_list, desc=CONVERT_MSG)
+        for slide_obj in slide_obj_list:
             if slide_obj.is_empty:
                 msg = f"{slide_obj.name} appears to be empty and will be skipped during registration"
                 valtils.print_warning(msg)
@@ -2655,12 +2728,16 @@ class Valis(object):
         composite_img_list = [None] * self.size
 
         thumbnail_s = np.min(self.thumbnail_size/np.array(rigid_registrar.img_obj_list[0].padded_shape_rc))
-        for i, img_obj in enumerate(rigid_registrar.img_obj_list):
-            img = img_obj.image
-            padded_img = transform.warp(img, img_obj.T, preserve_range=True,
+
+        def _pad_one(img_obj):
+            padded_img = transform.warp(img_obj.image, img_obj.T, preserve_range=True,
                                         output_shape=img_obj.padded_shape_rc)
 
-            composite_img_list[i] = warp_tools.rescale_img(padded_img, scaling=thumbnail_s)
+            return warp_tools.rescale_img(padded_img, scaling=thumbnail_s)
+
+        composite_img_list = self._map_slides(_pad_one, rigid_registrar.img_obj_list)
+        for i, img_obj in enumerate(rigid_registrar.img_obj_list):
+            img = img_obj.image
 
             img_corners_rc = warp_tools.get_corners_of_image(img.shape[0:2])
             warped_corners_xy = warp_tools.warp_xy(img_corners_rc[:, ::-1], img_obj.T)
@@ -2826,7 +2903,7 @@ class Valis(object):
 
         pathlib.Path(self.processed_dir).mkdir(exist_ok=True, parents=True)
 
-        for i, slide_obj in enumerate(tqdm.tqdm(self.slide_dict.values(), desc=PROCESS_IMG_MSG, unit="image")):
+        def _process_one(slide_obj):
 
             processing_cls, processing_kwargs = processor_dict[slide_obj.name]
 
@@ -2892,7 +2969,7 @@ class Valis(object):
             warp_tools.save_img(processed_f_out, processed_img)
 
             # Save thumbnails of mask
-            if self.crop_for_rigid_reg or self.create_masks:
+            if (self.crop_for_rigid_reg or self.create_masks) and getattr(self, "save_debug_imgs", True):
                 pathlib.Path(self.mask_dir).mkdir(exist_ok=True, parents=True)
                 thumbnail_mask = self.create_thumbnail(mask, thumbnail_size=self.thumbnail_size)
                 if slide_obj.img_type == slide_tools.IHC_NAME:
@@ -2903,6 +2980,8 @@ class Valis(object):
                 thumbnail_mask_outline = viz.draw_outline(thumbnail_img, thumbnail_mask)
                 outline_f_out = os.path.join(self.mask_dir, f'{slide_obj.name}.png')
                 warp_tools.save_img(outline_f_out, thumbnail_mask_outline)
+
+        self._map_slides(_process_one, self.slide_dict.values(), desc=PROCESS_IMG_MSG)
 
         if self.norm_method is not None:
             self.target_processing_hist, self.target_processing_stats = self.normalize_images()
@@ -2923,7 +3002,7 @@ class Valis(object):
         return cropped_mask
 
     def denoise_images(self):
-        for i, slide_obj in enumerate(tqdm.tqdm(self.slide_dict.values(), desc=DENOISE_MSG, unit="image")):
+        def _denoise_one(slide_obj):
             if slide_obj.rigid_reg_mask is None:
                 is_ihc = slide_obj.img_type == slide_tools.IHC_NAME
                 _, tissue_mask = preprocessing.create_tissue_mask(slide_obj.image, is_ihc)
@@ -2939,21 +3018,25 @@ class Valis(object):
             denoised = preprocessing.denoise_img(slide_obj.processed_img, mask=denoise_mask)
             warp_tools.save_img(slide_obj.processed_img_f, denoised)
 
+        self._map_slides(_denoise_one, self.slide_dict.values(), desc=DENOISE_MSG)
+
     def normalize_images(self, all_histogram=None, all_img_stats=None):
         """Normalize intensity values in images
         """
-        img_list = [None] * self.size
-        mask_list = [None] * self.size
-        for i, slide_obj in enumerate(self.slide_dict.values()):
+        def _read_one(slide_obj):
             vips_img = pyvips.Image.new_from_file(slide_obj.processed_img_f)
             img = warp_tools.vips2numpy(vips_img)
-            img_list[i] = img
-            mask_list[i] = self.crop_rigid_reg_mask(slide_obj)
+            return img, self.crop_rigid_reg_mask(slide_obj)
+
+        img_mask_list = self._map_slides(_read_one, self.slide_dict.values())
+        img_list = [x[0] for x in img_mask_list]
+        mask_list = [x[1] for x in img_mask_list]
 
         if all_histogram is None or all_img_stats is None:
             all_histogram, all_img_stats = preprocessing.collect_img_stats(img_list, mask_list=mask_list)
 
-        for i, slide_obj in enumerate(tqdm.tqdm(self.slide_dict.values(), desc=NORM_IMG_MSG, unit="image")):
+        def _norm_one(i_slide):
+            i, slide_obj = i_slide
             img = img_list[i]
             if self.norm_method == "histo_match":
                 normed_img = preprocessing.match_histograms(img, all_histogram)
@@ -2964,6 +3047,8 @@ class Valis(object):
             slide_obj.processed_img = normed_img
 
             warp_tools.save_img(slide_obj.processed_img_f, normed_img)
+
+        self._map_slides(_norm_one, enumerate(self.slide_dict.values()), desc=NORM_IMG_MSG)
 
         return all_histogram, all_img_stats
 
@@ -3448,6 +3533,11 @@ class Valis(object):
 
         self.aligned_img_shape_rc = rigid_reg_shape
         n_digits = len(str(rigid_registrar.size))
+
+        # Won't know if single channel image is processed RGB (bight bg) or IF channel (dark bg)
+        bg_slide_list = [self.slide_dict[o.name] for o in rigid_registrar.img_obj_list if self.slide_dict[o.name].image.ndim > 2]
+        self._map_slides(lambda slide_obj: slide_obj.get_bg_color_px_pos(), bg_slide_list)
+
         for slide_reg_obj in rigid_registrar.img_obj_list:
             slide_obj = self.slide_dict[slide_reg_obj.name]
             slide_obj.M_for_cropped = cropped_M_dict[slide_obj.name]
@@ -3457,9 +3547,6 @@ class Valis(object):
             slide_obj.stack_idx = slide_reg_obj.stack_idx
             slide_obj.rigid_reg_img_f = os.path.join(self.reg_dst_dir,
                                                      str.zfill(str(slide_obj.stack_idx), n_digits) + "_" + slide_obj.name + ".png")
-            if slide_obj.image.ndim > 2:
-                # Won't know if single channel image is processed RGB (bight bg) or IF channel (dark bg)
-                slide_obj.get_bg_color_px_pos()
 
             if slide_reg_obj.stack_idx == self.reference_img_idx:
                 continue
@@ -3482,44 +3569,53 @@ class Valis(object):
         overlap_mask_bbox_xywh = overlap_mask_bbox_xywh.astype(int)
 
         # Create original overlap image #
+        save_debug_imgs = getattr(self, "save_debug_imgs", True)
         pathlib.Path(self.overlap_dir).mkdir(exist_ok=True, parents=True)
-        self.original_overlap_img = self.create_original_composite_img(rigid_registrar)
-        original_overlap_img_fout = os.path.join(self.overlap_dir, self.name + "_original_overlap.png")
-        warp_tools.save_img(original_overlap_img_fout,  self.original_overlap_img)
+        if save_debug_imgs:
+            self.original_overlap_img = self.create_original_composite_img(rigid_registrar)
+            original_overlap_img_fout = os.path.join(self.overlap_dir, self.name + "_original_overlap.png")
+            warp_tools.save_img(original_overlap_img_fout,  self.original_overlap_img)
 
         pathlib.Path(self.reg_dst_dir).mkdir(exist_ok=True, parents=True)
 
         if self.denoise_rigid:
 
             # Processed image may have been denoised for rigid registration. Replace with unblurred image
-            for img_obj in rigid_registrar.img_obj_list:
+            def _unblur_one(img_obj):
                 matching_slide = self.slide_dict[img_obj.name]
                 reg_img = warp_tools.warp_img(matching_slide.processed_img, M=img_obj.M, out_shape_rc=img_obj.registered_shape_rc)
                 img_obj.registered_img = reg_img
                 img_obj.image = matching_slide.processed_img
 
-        rigid_img_list = [self.create_thumbnail(img_obj.registered_img, thumbnail_size=self.thumbnail_size) for img_obj in rigid_registrar.img_obj_list]
-        thumbnail_s = np.min(np.array(rigid_img_list[0].shape)/np.array(rigid_registrar.img_obj_list[0].registered_img.shape[0:2]))
-        self.rigid_overlap_img = self.draw_overlap_img(img_list=rigid_img_list)
+            self._map_slides(_unblur_one, rigid_registrar.img_obj_list)
 
-        rigid_overlap_img_fout = os.path.join(self.overlap_dir, self.name + "_rigid_overlap.png")
-        warp_tools.save_img(rigid_overlap_img_fout, self.rigid_overlap_img, thumbnail_size=self.thumbnail_size)
+        if save_debug_imgs:
+            rigid_img_list = self._map_slides(lambda img_obj: self.create_thumbnail(img_obj.registered_img, thumbnail_size=self.thumbnail_size), rigid_registrar.img_obj_list)
+            thumbnail_s = np.min(np.array(rigid_img_list[0].shape)/np.array(rigid_registrar.img_obj_list[0].registered_img.shape[0:2]))
+            self.rigid_overlap_img = self.draw_overlap_img(img_list=rigid_img_list)
+
+            rigid_overlap_img_fout = os.path.join(self.overlap_dir, self.name + "_rigid_overlap.png")
+            warp_tools.save_img(rigid_overlap_img_fout, self.rigid_overlap_img, thumbnail_size=self.thumbnail_size)
 
         # Overwrite black and white processed images #
-        for slide_name, slide_obj in self.slide_dict.items():
+        def _save_rigid_one(slide_name):
+            slide_obj = self.slide_dict[slide_name]
             slide_reg_obj = rigid_registrar.img_obj_dict[slide_name]
 
-            if not slide_obj.is_rgb:
-                img_to_warp = slide_obj.pad_cropped_processed_img()
-            else:
-                img_to_warp = slide_obj.image
-            img_to_warp = warp_tools.resize_img(img_to_warp, slide_obj.processed_img_shape_rc)
+            if save_debug_imgs:
+                if not slide_obj.is_rgb:
+                    img_to_warp = slide_obj.pad_cropped_processed_img()
+                else:
+                    img_to_warp = slide_obj.image
+                img_to_warp = warp_tools.resize_img(img_to_warp, slide_obj.processed_img_shape_rc)
 
-            warped_img = slide_obj.warp_img(img_to_warp, non_rigid=False, crop=self.crop)
-            warp_tools.save_img(slide_obj.rigid_reg_img_f, warped_img.astype(np.uint8), thumbnail_size=self.thumbnail_size)
+                warped_img = slide_obj.warp_img(img_to_warp, non_rigid=False, crop=self.crop)
+                warp_tools.save_img(slide_obj.rigid_reg_img_f, warped_img.astype(np.uint8), thumbnail_size=self.thumbnail_size)
 
             # Replace processed image with a thumbnail #
             warp_tools.save_img(slide_obj.processed_img_f, slide_reg_obj.image, thumbnail_size=self.thumbnail_size)
+
+        self._map_slides(_save_rigid_one, list(self.slide_dict.keys()))
 
         return rigid_registrar
 
@@ -3637,6 +3733,9 @@ class Valis(object):
         for slide_obj in self.slide_dict.values():
             slide_obj.non_rigid_reg_mask = non_rigid_mask
 
+        if not getattr(self, "save_debug_imgs", True):
+            return
+
         # Save thumbnail of mask
         ref_slide = self.get_ref_slide()
         if ref_slide.img_type == slide_tools.IHC_NAME:
@@ -3668,9 +3767,11 @@ class Valis(object):
         if slide_list is None:
             slide_list = list(self.slide_dict.values())
 
-        for slide_obj in slide_list:
+        def _warp_bbox_one(slide_obj):
             img_bbox = np.full(slide_obj.processed_img_shape_rc, 255, dtype=np.uint8)
-            rigid_mask = slide_obj.warp_img(img_bbox, non_rigid=False, crop=False, interp_method="nearest")
+            return slide_obj.warp_img(img_bbox, non_rigid=False, crop=False, interp_method="nearest")
+
+        for rigid_mask in self._map_slides(_warp_bbox_one, slide_list):
             combo_mask[rigid_mask > 0] += 1
 
         n = len(slide_list)
@@ -3691,10 +3792,9 @@ class Valis(object):
         combo_mask = np.zeros(self.aligned_img_shape_rc, dtype=int)
         summary_img = np.zeros(self.aligned_img_shape_rc)
 
-        for i, slide_obj in enumerate(slide_list):
+        def _warp_masked_one(slide_obj):
             # Determine where images overlap
             rigid_mask = slide_obj.warp_img(slide_obj.rigid_reg_mask, non_rigid=False, crop=False, interp_method="nearest")
-            combo_mask[rigid_mask > 0] += 1
 
             # Caclulate running average
             padded_processed = slide_obj.pad_cropped_processed_img()
@@ -3703,6 +3803,11 @@ class Valis(object):
             for_summary = slide_obj.warp_img(padded_processed, non_rigid=False, crop=False).astype(float)
             for_summary = exposure.rescale_intensity(for_summary, out_range=(0, 1))
             for_summary = exposure.equalize_adapthist(for_summary)
+
+            return rigid_mask, for_summary
+
+        for rigid_mask, for_summary in self._map_slides(_warp_masked_one, slide_list):
+            combo_mask[rigid_mask > 0] += 1
             summary_img = np.dstack([for_summary, summary_img]).max(axis=2)
 
         summary_img /= summary_img.max()
@@ -3711,8 +3816,7 @@ class Valis(object):
 
         # Remake masks, weighting by summary image
         weighted_combo_mask = np.zeros(self.aligned_img_shape_rc, dtype=int)
-        weighted_mask_list = [None] * self.size
-        for i, slide_obj in enumerate(slide_list):
+        def _weighted_mask_one(slide_obj):
             warped_processed = slide_obj.warp_img(slide_obj.pad_cropped_processed_img(), non_rigid=False, crop=False).astype(float)
             if combo_mask.max() > 0:
                 warped_processed[combo_mask == 0] = 0
@@ -3721,7 +3825,10 @@ class Valis(object):
             wt, _ = filters.threshold_multiotsu(weighted_processed)
             weighted_mask = 255*(weighted_processed > wt).astype(np.uint8)
             weighted_mask = preprocessing.mask2contours(weighted_mask, 1)
-            weighted_mask_list[i] = weighted_mask
+            return weighted_mask
+
+        weighted_mask_list = self._map_slides(_weighted_mask_one, slide_list)
+        for weighted_mask in weighted_mask_list:
             weighted_combo_mask[weighted_mask > 0] += 1
 
         temp_non_rigid_mask = 255*filters.apply_hysteresis_threshold(weighted_combo_mask, 0.5, hyst_thresh).astype(np.uint8) # At least 2 masks are touching
@@ -3958,7 +4065,7 @@ class Valis(object):
         slide_mask_list = [None] * self.size
 
         # print("\n======== Preparing images for non-rigid registration\n")
-        for slide_obj in tqdm.tqdm(self.slide_dict.values(), desc=PREP_NON_RIGID_MSG, unit="image"):
+        def _prep_one(slide_obj):
             # Get image to warp. Likely a larger image scaled down to specified shape #
             src_img_shape_rc, src_M = warp_tools.get_src_img_shape_and_M(transformation_src_shape_rc=slide_obj.processed_img_shape_rc,
                                                                             transformation_dst_shape_rc=slide_obj.reg_img_shape_rc,
@@ -4053,13 +4160,20 @@ class Valis(object):
             scaled_mask_list[slide_obj.stack_idx] = processing_mask
             slide_mask_list[slide_obj.stack_idx] = slide_mask
 
+            return dxdy
+
+        # Each slide fills its own `stack_idx` position in the lists
+        dxdy_list = self._map_slides(_prep_one, self.slide_dict.values(), desc=PREP_NON_RIGID_MSG)
+        dxdy = dxdy_list[-1] if len(dxdy_list) > 0 else None
 
         # Normalize images. Since they are ROI, probably have different image stats
         # Warp after normalization, since padding after warping can create a lot of empty space that throws off normalization
         if not use_tiler and self.norm_method is not None and not rgb:
 
             all_histogram, all_img_stats = preprocessing.collect_img_stats(scaled_img_list)
-            for i, img in enumerate(scaled_img_list):
+
+            def _norm_warp_one(i):
+                img = scaled_img_list[i]
                 if self.norm_method == "histo_match":
                     normed_img = preprocessing.match_histograms(img, all_histogram)
                 elif self.norm_method == "img_stats":
@@ -4078,7 +4192,9 @@ class Valis(object):
                     out_shape_rc=full_out_shape,
                     bbox_xywh=mask_bbox_xywh)
 
-                scaled_img_list[i] = processed_warped_img
+                return processed_warped_img
+
+            scaled_img_list = self._map_slides(_norm_warp_one, range(len(scaled_img_list)))
 
 
         img_dict = {serial_non_rigid.IMG_LIST_KEY: scaled_img_list,
@@ -4265,7 +4381,7 @@ class Valis(object):
             bbox_w = 0
             bbox_h = 0
 
-            for nr_obj in non_rigid_registrar.non_rigid_obj_list:
+            def _rescale_dxdy_one(nr_obj):
                 slide_obj = self.get_slide(nr_obj.name)
                 rigid_obj = rigid_registrar.img_obj_dict[nr_obj.name]
                 crop_T = np.eye(3)
@@ -4288,16 +4404,23 @@ class Valis(object):
                                         M=inv_M,
                                         out_shape_rc=slide_obj.uncropped_processed_img_shape_rc)
                 warped_bk_dxdy = warp_tools.warp_img(bk_dxdy_in_original, M=displacement_M, out_shape_rc=rescaled_dxdy_shape_rc)
-                bk_for_crop_for_rigid_reg[slide_obj.name] = np.array([warped_bk_dxdy[..., 0], warped_bk_dxdy[..., 1]])
+                warped_bk_dxdy = np.array([warped_bk_dxdy[..., 0], warped_bk_dxdy[..., 1]])
 
                 fwd_dxdy_in_original = warp_tools.warp_img(np.dstack(nr_obj.fwd_dxdy),
                                         M=inv_M,
                                         out_shape_rc=slide_obj.uncropped_processed_img_shape_rc)
                 warped_fwd_dxdy = warp_tools.warp_img(fwd_dxdy_in_original, M=displacement_M, out_shape_rc=rescaled_dxdy_shape_rc)
-                fwd_for_crop_for_rigid_reg[slide_obj.name] = np.array([warped_fwd_dxdy[..., 0], warped_fwd_dxdy[..., 1]])
+                warped_fwd_dxdy = np.array([warped_fwd_dxdy[..., 0], warped_fwd_dxdy[..., 1]])
 
                 displacement_corners = warp_tools.get_corners_of_image(nr_obj.bk_dxdy[0].shape)[:, ::-1]
                 displacement_bbox_in_rigid = warp_tools.xy2bbox(warp_tools.warp_xy(displacement_corners, M=inv_M @ displacement_M))
+
+                return slide_obj.name, warped_bk_dxdy, warped_fwd_dxdy, displacement_bbox_in_rigid
+
+            for slide_name, warped_bk_dxdy, warped_fwd_dxdy, displacement_bbox_in_rigid in \
+                    self._map_slides(_rescale_dxdy_one, non_rigid_registrar.non_rigid_obj_list):
+                bk_for_crop_for_rigid_reg[slide_name] = warped_bk_dxdy
+                fwd_for_crop_for_rigid_reg[slide_name] = warped_fwd_dxdy
 
                 bbox_x = min(displacement_bbox_in_rigid[0], bbox_x)
                 bbox_y = min(displacement_bbox_in_rigid[1], bbox_y)
@@ -4312,22 +4435,30 @@ class Valis(object):
         overlap_mask, overlap_mask_bbox_xywh = self.get_crop_mask(self.crop)
         overlap_mask_bbox_xywh = overlap_mask_bbox_xywh.astype(int)
 
-        thumbnail_s = np.min(self.thumbnail_size/warp_tools.get_shape(non_rigid_registrar.non_rigid_obj_list[0].registered_img)[0:2])
-        non_rigid_img_list = [warp_tools.rescale_img(nr_img_obj.registered_img, thumbnail_s) for nr_img_obj in non_rigid_registrar.non_rigid_obj_list]
-        if isinstance(non_rigid_img_list[0], pyvips.Image):
-            non_rigid_img_list = [warp_tools.vips2numpy(x) for x in non_rigid_img_list]
+        save_debug_imgs = getattr(self, "save_debug_imgs", True)
+        if save_debug_imgs:
+            thumbnail_s = np.min(self.thumbnail_size/warp_tools.get_shape(non_rigid_registrar.non_rigid_obj_list[0].registered_img)[0:2])
 
-        if non_rigid_img_list[0].ndim == 3:
-            # Non-rigid performed on RGB images
-            non_rigid_img_list = [ (255*(1 - skcolor.rgb2gray(img))).astype(np.uint8) for img in non_rigid_img_list]
+            def _nr_thumbnail_one(nr_img_obj):
+                thumb = warp_tools.rescale_img(nr_img_obj.registered_img, thumbnail_s)
+                if isinstance(thumb, pyvips.Image):
+                    thumb = warp_tools.vips2numpy(thumb)
+                if thumb.ndim == 3:
+                    # Non-rigid performed on RGB images
+                    thumb = (255*(1 - skcolor.rgb2gray(thumb))).astype(np.uint8)
+                return thumb
 
-        self.non_rigid_overlap_img  = self.draw_overlap_img(img_list=non_rigid_img_list)
+            non_rigid_img_list = self._map_slides(_nr_thumbnail_one, non_rigid_registrar.non_rigid_obj_list)
 
-        overlap_img_fout = os.path.join(self.overlap_dir, self.name + "_non_rigid_overlap.png")
-        warp_tools.save_img(overlap_img_fout, self.non_rigid_overlap_img)
+            self.non_rigid_overlap_img  = self.draw_overlap_img(img_list=non_rigid_img_list)
+
+            overlap_img_fout = os.path.join(self.overlap_dir, self.name + "_non_rigid_overlap.png")
+            warp_tools.save_img(overlap_img_fout, self.non_rigid_overlap_img)
 
         n_digits = len(str(self.size))
-        for slide_name, slide_obj in self.slide_dict.items():
+
+        def _set_dxdy_one(slide_name):
+            slide_obj = self.slide_dict[slide_name]
             img_save_id = str.zfill(str(slide_obj.stack_idx), n_digits)
             slide_nr_reg_obj = non_rigid_registrar.non_rigid_obj_dict[slide_name]
 
@@ -4358,7 +4489,10 @@ class Valis(object):
 
             slide_obj.nr_rigid_reg_img_f = os.path.join(self.non_rigid_dst_dir, img_save_id + "_" + slide_obj.name + ".png")
 
-        for slide_name, slide_obj in self.slide_dict.items():
+        self._map_slides(_set_dxdy_one, list(self.slide_dict.keys()))
+
+        def _save_non_rigid_one(slide_name):
+            slide_obj = self.slide_dict[slide_name]
             img_save_id = str.zfill(str(slide_obj.stack_idx), n_digits)
             slide_nr_reg_obj = non_rigid_registrar.non_rigid_obj_dict[slide_name]
             if not slide_obj.is_rgb:
@@ -4399,6 +4533,9 @@ class Valis(object):
 
             deform_img_f = os.path.join(self.deformation_field_dir, img_save_id + "_" + slide_obj.name + ".png")
             warp_tools.save_img(deform_img_f, thumbanil_deform_grid, thumbnail_size=self.thumbnail_size)
+
+        if save_debug_imgs:
+            self._map_slides(_save_non_rigid_one, list(self.slide_dict.keys()))
 
         return non_rigid_registrar
 
@@ -4479,8 +4616,8 @@ class Valis(object):
         ref_slide = self.get_ref_slide()
         ref_diagonal = np.sqrt(np.sum(np.power(ref_slide.processed_img_shape_rc, 2)))
 
-        measure_idx = []
-        for slide_obj in tqdm.tqdm(self.slide_dict.values(), desc=MEASURE_MSG, unit="image"):
+        def _measure_one(slide_obj):
+            # Each slide only fills position `i` of the lists. Returns `i` if error was measured
             i = slide_obj.stack_idx
             slide_name = slide_obj.name
 
@@ -4492,9 +4629,8 @@ class Valis(object):
             path_list[i] = slide_obj.src_f
 
             if slide_obj.name == ref_slide.name or slide_obj.is_empty:
-                continue
+                return None
 
-            measure_idx.append(i)
             prev_slide_obj = slide_obj.fixed_slide
             to_list[i] = prev_slide_obj.name
 
@@ -4566,6 +4702,11 @@ class Valis(object):
                 median_d_nr = np.median(nr_d)
                 all_nr_d[i] = median_d_nr
                 all_nr_tre[i] = mean_nr_tre
+
+            return i
+
+        measured = self._map_slides(_measure_one, self.slide_dict.values(), desc=MEASURE_MSG)
+        measure_idx = [i for i in measured if i is not None]
 
         weights = np.array(all_n)[measure_idx]
         mean_og_d = np.average(np.array(all_og_d)[measure_idx], weights=weights)
