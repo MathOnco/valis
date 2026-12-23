@@ -64,6 +64,7 @@ def main():
     p.add_argument("--label", default="run")
     p.add_argument("--profile", action="store_true", help="also dump cProfile top-60 by cumtime")
     p.add_argument("--valis-kwargs", default="{}", help="JSON dict of extra Valis(...) kwargs")
+    p.add_argument("--reader", default=None, help="force a slide_io reader class, e.g. BioFormatsSlideReader")
     args = p.parse_args()
 
     if os.path.exists(args.out):
@@ -81,7 +82,11 @@ def main():
     if prof:
         prof.enable()
     reg = registration.Valis(args.src, args.out, name="bench", **extra)
-    rigid, non_rigid, error_df = reg.register()
+    reg_kwargs = {}
+    if args.reader:
+        from valis import slide_io
+        reg_kwargs["reader_cls"] = getattr(slide_io, args.reader)
+    rigid, non_rigid, error_df = reg.register(**reg_kwargs)
     if prof:
         prof.disable()
     total = time.perf_counter() - t0
@@ -102,6 +107,7 @@ def main():
         "label": args.label,
         "src": args.src,
         "valis_kwargs": extra,
+        "reader": args.reader,
         "import_s": round(import_s, 2),
         "total_s": round(total, 2),
         "stages_s": {k: round(v, 2) for k, v in sorted(STAGE_TIMES.items(), key=lambda kv: -kv[1])},
