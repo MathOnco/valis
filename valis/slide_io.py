@@ -2882,34 +2882,129 @@ class ImageReader(SlideReader):
         return channel_names
 
 
+import collections as _ss_collections
+import concurrent.futures as _ss_futures
+import random as _ss_random
+import threading as _ss_threading
+from requests.adapters import HTTPAdapter as _SSHTTPAdapter
+
+_SS_DEFAULT_MAX_WORKERS = 16
+_SS_DEFAULT_MAX_RETRIES = 3
+_SS_DEFAULT_RETRY_BACKOFF_S = 0.5
+_SS_DEFAULT_TIMEOUT_S = (10, 60)  # (connect, read)
+_SS_DEFAULT_TILE_CACHE_MB = 256
+_SS_RETRY_STATUS = frozenset([429, 500, 502, 503, 504])
+_SS_AUTH_STATUS = frozenset([401, 403])
+# Process-wide cap on concurrent tile requests over all readers (VALIS may read several
+# slides at once); keeps load on the SlideScore server polite.
+_SS_MAX_INFLIGHT = int(os.environ.get("VALIS_SLIDESCORE_MAX_INFLIGHT", 32))
+_SS_INFLIGHT = _ss_threading.BoundedSemaphore(max(1, _SS_MAX_INFLIGHT))
+
+
+class _SlideScoreTileError(Exception):
+    """Tile could not be fetched or decoded after all retries"""
+
+
+class _TileLRUCache(object):
+    """Thread-safe LRU of decoded tiles, bounded by total bytes"""
+
+    def __init__(self, max_bytes):
+        self.max_bytes = int(max(0, max_bytes))
+        self._data = _ss_collections.OrderedDict()
+        self._nbytes = 0
+        self._lock = _ss_threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key):
+        if self.max_bytes <= 0:
+            return None
+        with self._lock:
+            val = self._data.get(key)
+            if val is None:
+                self.misses += 1
+                return None
+            self._data.move_to_end(key)
+            self.hits += 1
+            return val
+
+    def put(self, key, arr):
+        nb = arr.nbytes
+        if self.max_bytes <= 0 or nb > self.max_bytes:
+            return
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._nbytes -= old.nbytes
+            self._data[key] = arr
+            self._nbytes += nb
+            while self._nbytes > self.max_bytes and self._data:
+                _, ev = self._data.popitem(last=False)
+                self._nbytes -= ev.nbytes
+
+    def clear(self):
+        with self._lock:
+            self._data.clear()
+            self._nbytes = 0
+
+    @property
+    def nbytes(self):
+        return self._nbytes
+
+    def __len__(self):
+        return len(self._data)
+
+
 class SlideScoreSlideReader(SlideReader):
-    """Read slides from SlideScore using tile fetching
-    
-    Minimal implementation based on fetch_tiles.py working example.
-    Core functions: fetch_tiles and stitch_tiles.
+    """Read slides from SlideScore using DeepZoom tile fetching
+
+    Tiles are fetched concurrently over a pooled keep-alive ``requests.Session``,
+    retried with exponential backoff on connection errors / 5xx / 429 (and with
+    refreshed tile-server auth on 401/403), decoded in the worker threads, and
+    written straight into a preallocated output array. Decoded tiles are kept in a
+    byte-bounded LRU cache so repeated reads of the same level/region (VALIS reads
+    each slide several times during registration) do not hit the network again.
+    Tiles that still fail after all retries are left black and a single warning
+    with the failure count is printed per read.
+
+    Extra keyword-only parameters (all optional)
+    --------------------------------------------
+    max_workers : int
+        Concurrent tile requests per reader (default 16).
+    max_retries : int
+        Retries per tile after the first attempt (default 3).
+    retry_backoff_s : float
+        Base of the exponential backoff between retries (default 0.5 s).
+    request_timeout : float or (float, float)
+        ``requests`` timeout (default (10, 60)).
+    tile_cache_mb : float
+        Size of the decoded-tile LRU cache in MB (default 256, 0 disables).
     """
-    
-    def __init__(self, src_f, slidescore_client=None, study_id=None, image_id=None, 
-                 use_tiles=True, temp_dir=None, slidescore_host=None, *args, **kwargs):
+
+    def __init__(self, src_f, slidescore_client=None, study_id=None, image_id=None,
+                 use_tiles=True, temp_dir=None, slidescore_host=None, *args,
+                 max_workers=_SS_DEFAULT_MAX_WORKERS, max_retries=_SS_DEFAULT_MAX_RETRIES,
+                 retry_backoff_s=_SS_DEFAULT_RETRY_BACKOFF_S, request_timeout=_SS_DEFAULT_TIMEOUT_S,
+                 tile_cache_mb=_SS_DEFAULT_TILE_CACHE_MB, **kwargs):
         if not SLIDESCORE_AVAILABLE:
             raise ImportError("SlideScore-python-sdk is not installed")
-        
+
         # Parse slidescore:// URL if provided
         if isinstance(src_f, str) and src_f.startswith("slidescore://"):
             parts = src_f.replace("slidescore://", "").split("/")
             if len(parts) >= 2:
                 study_id = int(parts[0])
                 image_id = int(parts[1])
-        
+
         if slidescore_client is None or study_id is None or image_id is None:
             raise ValueError("slidescore_client, study_id, and image_id must be provided")
-        
+
         self.slidescore_client = slidescore_client
         self.study_id = study_id
         self.image_id = image_id
         self.use_tiles = use_tiles
         self.temp_dir = temp_dir
-        
+
         # Store host URL (same as fetch_tiles.py)
         if slidescore_host is None:
             end_point = self.slidescore_client.end_point
@@ -2919,81 +3014,262 @@ class SlideScoreSlideReader(SlideReader):
                 self.slidescore_host = end_point.replace("/Api/", "").rstrip('/')
         else:
             self.slidescore_host = slidescore_host.rstrip('/')
-        
+
+        self.max_workers = max(1, int(max_workers))
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
+        self.request_timeout = request_timeout
+        self.tile_cache_mb = float(tile_cache_mb)
+
         # Cache for metadata and auth
         self._img_metadata = None
         self._img_auth = None
-        
+        self._init_runtime()
+
         super().__init__(src_f=src_f, *args, **kwargs)
         self.metadata = self.create_metadata()
-    
+
+    # ------------------------------------------------------------------
+    # Runtime state (session, pool, cache) -- not pickled
+    # ------------------------------------------------------------------
+    _RUNTIME_ATTRS = ("_session", "_executor", "_runtime_lock", "_tile_cache")
+
+    def _init_runtime(self):
+        self._session = None
+        self._executor = None
+        self._runtime_lock = _ss_threading.RLock()
+        self._tile_cache = _TileLRUCache(self.tile_cache_mb * 1024 ** 2)
+        self.n_tile_requests = 0
+        self.n_failed_tiles = 0
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for k in self._RUNTIME_ATTRS:
+            state.pop(k, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # Readers pickled before these options existed
+        for k, v in (("max_workers", _SS_DEFAULT_MAX_WORKERS), ("max_retries", _SS_DEFAULT_MAX_RETRIES),
+                     ("retry_backoff_s", _SS_DEFAULT_RETRY_BACKOFF_S),
+                     ("request_timeout", _SS_DEFAULT_TIMEOUT_S), ("tile_cache_mb", _SS_DEFAULT_TILE_CACHE_MB)):
+            if not hasattr(self, k):
+                setattr(self, k, v)
+        self._init_runtime()
+
+    def _get_session(self):
+        if self._session is None:
+            with self._runtime_lock:
+                if self._session is None:
+                    session = requests.Session()
+                    adapter = _SSHTTPAdapter(pool_connections=4, pool_maxsize=self.max_workers,
+                                             max_retries=0, pool_block=False)
+                    session.mount("http://", adapter)
+                    session.mount("https://", adapter)
+                    self._session = session
+        return self._session
+
+    def _get_executor(self):
+        if self._executor is None:
+            with self._runtime_lock:
+                if self._executor is None:
+                    self._executor = _ss_futures.ThreadPoolExecutor(
+                        max_workers=self.max_workers,
+                        thread_name_prefix=f"slidescore-{self.image_id}")
+        return self._executor
+
+    def close(self):
+        """Release the HTTP connection pool, worker threads and tile cache"""
+        with self._runtime_lock:
+            if self._executor is not None:
+                self._executor.shutdown(wait=False)
+                self._executor = None
+            if self._session is not None:
+                self._session.close()
+                self._session = None
+            self._tile_cache.clear()
+
+    def clear_tile_cache(self):
+        self._tile_cache.clear()
+
+    def __del__(self):
+        try:
+            ex = self.__dict__.get("_executor")
+            if ex is not None:
+                ex.shutdown(wait=False)
+            sess = self.__dict__.get("_session")
+            if sess is not None:
+                sess.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # SlideScore API
+    # ------------------------------------------------------------------
     def _get_image_metadata(self):
         """Fetch image metadata (same as fetch_tiles.py)"""
         if self._img_metadata is None:
             response = self.slidescore_client.perform_request(
-                "GetImageMetadata", 
-                {"imageid": self.image_id}, 
+                "GetImageMetadata",
+                {"imageid": self.image_id},
                 method="GET"
             )
             self._img_metadata = response.json()["metadata"]
         return self._img_metadata
-    
-    def _get_image_auth(self):
+
+    def _get_image_auth(self, refresh=False):
         """Get tile server auth (same as fetch_tiles.py)"""
-        if self._img_auth is None:
-            response = self.slidescore_client.perform_request(
-                "GetTileServer", 
-                {"imageid": self.image_id}, 
-                method="GET"
-            )
-            self._img_auth = response.json()
+        if self._img_auth is None or refresh:
+            with self._runtime_lock:
+                if self._img_auth is None or refresh:
+                    response = self.slidescore_client.perform_request(
+                        "GetTileServer",
+                        {"imageid": self.image_id},
+                        method="GET"
+                    )
+                    self._img_auth = response.json()
         return self._img_auth
-    
+
     def _fetch_tile(self, level, col, row):
-        """Fetch a single tile (exact same as fetch_tiles.py line 8-13)"""
-        img_auth = self._get_image_auth()
-        url = f'{self.slidescore_host}/i/{self.image_id}/{img_auth["urlPart"]}/i_files/{level}/{col}_{row}.jpeg'
-        response = requests.get(url, cookies={"t": img_auth["cookiePart"]})
-        response.raise_for_status()  # Same as fetch_tiles.py - raises on error
-        return response.content
-    
+        """Fetch the JPEG bytes of a single DeepZoom tile.
+
+        Uses the pooled session and retries with exponential backoff on
+        connection errors, timeouts, 429 and 5xx. On 401/403 the tile-server
+        auth is refreshed once. Raises on final failure.
+        """
+        session = self._get_session()
+        refreshed = False
+        attempt = 0
+        while True:
+            img_auth = self._get_image_auth()
+            url = f'{self.slidescore_host}/i/{self.image_id}/{img_auth["urlPart"]}/i_files/{level}/{col}_{row}.jpeg'
+            retryable = False
+            try:
+                self.n_tile_requests += 1
+                with _SS_INFLIGHT:
+                    response = session.get(url, cookies={"t": img_auth["cookiePart"]},
+                                           timeout=self.request_timeout)
+                status = response.status_code
+                if status < 400:
+                    return response.content
+                if status in _SS_AUTH_STATUS and not refreshed:
+                    refreshed = True
+                    self._get_image_auth(refresh=True)
+                    continue
+                retryable = status in _SS_RETRY_STATUS
+                response.raise_for_status()
+            except (requests.ConnectionError, requests.Timeout,
+                    requests.exceptions.ChunkedEncodingError) as e:
+                retryable = True
+                err = e
+            except requests.HTTPError as e:
+                err = e
+            if not retryable or attempt >= self.max_retries:
+                raise err
+            delay = self.retry_backoff_s * (2 ** attempt)
+            time.sleep(delay * (0.5 + _ss_random.random()))
+            attempt += 1
+
+    def _get_tile(self, level, col, row):
+        """Decoded BGR tile from cache or server. Raises _SlideScoreTileError on failure."""
+        key = (level, col, row)
+        tile = self._tile_cache.get(key)
+        if tile is not None:
+            return tile
+        try:
+            tile_bytes = self._fetch_tile(level, col, row)
+        except Exception as e:
+            raise _SlideScoreTileError(f"Error fetching tile ({col}, {row}) at level {level}: {e}")
+        tile = cv2.imdecode(np.frombuffer(tile_bytes, dtype=np.uint8), flags=1)
+        if tile is None:
+            raise _SlideScoreTileError(f"Failed to decode tile ({col}, {row}) at level {level}")
+        tile.flags.writeable = False  # shared via the cache
+        self._tile_cache.put(key, tile)
+        return tile
+
+    def _read_region_bgr(self, level, x0, y0, x1, y1, tile_size):
+        """Assemble [y0:y1, x0:x1] of a SlideScore (DeepZoom) level as a BGR array.
+
+        The region must already be clipped to the level bounds. Tiles are fetched
+        concurrently and each worker writes its tile's intersection straight into
+        the preallocated output. Failed tiles stay black.
+        """
+        out = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.uint8)
+        if x1 <= x0 or y1 <= y0:
+            return out
+        col0, col1 = x0 // tile_size, math.ceil(x1 / tile_size)
+        row0, row1 = y0 // tile_size, math.ceil(y1 / tile_size)
+
+        def _place(col, row):
+            tile = self._get_tile(level, col, row)
+            tx0, ty0 = col * tile_size, row * tile_size
+            # Tile pixels outside its tile_size x tile_size grid cell are ignored
+            th, tw = min(tile.shape[0], tile_size), min(tile.shape[1], tile_size)
+            ix0, iy0 = max(x0, tx0), max(y0, ty0)
+            ix1, iy1 = min(x1, tx0 + tw), min(y1, ty0 + th)
+            if ix1 > ix0 and iy1 > iy0:
+                out[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = tile[iy0 - ty0:iy1 - ty0, ix0 - tx0:ix1 - tx0]
+
+        coords = [(c, r) for r in range(row0, row1) for c in range(col0, col1)]
+        errors = []
+        if len(coords) == 1 or self.max_workers == 1:
+            for c, r in coords:
+                try:
+                    _place(c, r)
+                except _SlideScoreTileError as e:
+                    errors.append(e)
+        else:
+            ex = self._get_executor()
+            futures = [ex.submit(_place, c, r) for c, r in coords]
+            for f in futures:
+                try:
+                    f.result()
+                except _SlideScoreTileError as e:
+                    errors.append(e)
+
+        if errors:
+            self.n_failed_tiles += len(errors)
+            valtils.print_warning(
+                f"SlideScore image {self.image_id}: {len(errors)} of {len(coords)} tiles at level "
+                f"{level} could not be fetched after {self.max_retries} retries and were filled "
+                f"with black. First error: {errors[0]}")
+        return out
+
     def fetch_tiles(self, level, tile_col_start, tile_col_end, tile_row_start, tile_row_end):
-        """Fetch tiles in a grid (based on fetch_tiles.py lines 51-79)"""
+        """Fetch tiles in a grid (kept for backwards compatibility).
+
+        Returns a list of ``(tile_row, tile_heights)`` like the original
+        implementation. Tiles are fetched concurrently and cached.
+        """
         img_meta = self._get_image_metadata()
         tile_size = img_meta.get("osdTileSize", 256)
-        
+        coords = [(c, r) for r in range(tile_row_start, tile_row_end)
+                  for c in range(tile_col_start, tile_col_end)]
+
+        def _one(c, r):
+            try:
+                return self._get_tile(level, c, r)
+            except _SlideScoreTileError as e:
+                valtils.print_warning(str(e))
+                return np.zeros((tile_size, tile_size, 3), dtype=np.uint8)
+
+        if len(coords) > 1 and self.max_workers > 1:
+            imgs = list(self._get_executor().map(lambda cr: _one(*cr), coords))
+        else:
+            imgs = [_one(c, r) for c, r in coords]
+
+        n_cols = tile_col_end - tile_col_start
         tiles = []
-        for row_idx in range(tile_row_start, tile_row_end):
-            tile_row = []
-            tile_heights = []
-            
-            for col_idx in range(tile_col_start, tile_col_end):
-                try:
-                    tile_bytes = self._fetch_tile(level, col_idx, row_idx)
-                    jpeg_as_np = np.frombuffer(tile_bytes, dtype=np.uint8)
-                    tile_img = cv2.imdecode(jpeg_as_np, flags=1)
-                    if tile_img is not None:
-                        tile_row.append(tile_img)
-                        tile_heights.append(tile_img.shape[0])
-                    else:
-                        blank_tile = np.zeros((tile_size, tile_size, 3), dtype=np.uint8)
-                        tile_row.append(blank_tile)
-                        tile_heights.append(tile_size)
-                        valtils.print_warning(f"Failed to decode tile ({col_idx}, {row_idx})")
-                except Exception as e:
-                    blank_tile = np.zeros((tile_size, tile_size, 3), dtype=np.uint8)
-                    tile_row.append(blank_tile)
-                    tile_heights.append(tile_size)
-                    valtils.print_warning(f"Error fetching tile ({col_idx}, {row_idx}): {e}")
-            
-            tiles.append((tile_row, tile_heights))
-        
+        for i in range(tile_row_end - tile_row_start):
+            tile_row = imgs[i * n_cols:(i + 1) * n_cols]
+            tiles.append((tile_row, [t.shape[0] for t in tile_row]))
         return tiles
-    
+
     def stitch_tiles(self, tiles):
         """Stitch tiles together (exact same as fetch_tiles.py lines 81-94)"""
         stitched_rows = []
-        
+
         for tile_row, tile_heights in tiles:
             if tile_row:
                 if tile_heights:
@@ -3006,12 +3282,12 @@ class SlideScoreSlideReader(SlideReader):
                     stitched_rows.append(np.hstack(resized_row))
                 else:
                     stitched_rows.append(np.hstack(tile_row))
-        
+
         if not stitched_rows:
             raise ValueError("No tiles to stitch")
-        
+
         return np.vstack(stitched_rows)
-    
+
     def create_metadata(self):
         """Create metadata from SlideScore image metadata"""
         server = "slidescore"
@@ -3135,125 +3411,62 @@ class SlideScoreSlideReader(SlideReader):
         img_width = img_meta.get("level0Width", 0)
         img_height = img_meta.get("level0Height", 0)
         tile_size = img_meta.get("osdTileSize", 256)
-        
+
         if img_width == 0 or img_height == 0:
             raise ValueError("Image dimensions not available in metadata")
-        
+
         # SlideScore level system: level 0 = lowest res, max_level = highest res
         # VALIS level system: level 0 = highest res, higher levels = lower res
         max_level = math.ceil(math.log2(max(img_width, img_height)))
         valis_level = min(level, max_level)
-        
+
         # Map VALIS level to SlideScore level
         # VALIS level 0 (highest res) -> SlideScore level max_level (highest res)
         # VALIS level N (lower res) -> SlideScore level (max_level - N)
         slidescore_level = max_level - valis_level
         slidescore_level = max(0, min(slidescore_level, max_level))
-        
+
         # Calculate dimensions at this VALIS level
         scale = 2 ** valis_level
         level_width = img_width // scale
         level_height = img_height // scale
-        
+
         # Determine region to fetch (coordinates at VALIS level)
         if xywh is None:
             x, y, w, h = 0, 0, level_width, level_height
         else:
-            x, y, w, h = xywh
+            x, y, w, h = [int(v) for v in xywh]
             w = max(0, min(w, level_width - x))
             h = max(0, min(h, level_height - y))
         if w <= 0 or h <= 0:
             return np.zeros((0, 0, 3), dtype=np.uint8)
 
-        # Coordinates x/y/w/h are already in the requested VALIS level space.
-        # After level mapping, that level space is exactly what SlideScore expects
-        # for tile indexing at `slidescore_level`, so no additional scaling here.
-        slidescore_x = x
-        slidescore_y = y
-        slidescore_w = w
-        slidescore_h = h
-
-        # Calculate actual level dimensions at this SlideScore level
+        # Coordinates x/y/w/h are already in the requested VALIS level space,
+        # which is exactly SlideScore's tile-indexing space at `slidescore_level`.
         level_scale = 2 ** (max_level - slidescore_level)
         level_width_at_slidescore = img_width // level_scale
         level_height_at_slidescore = img_height // level_scale
 
-        # Full-image read path (used during registration preprocessing).
-        # Keep this direct and stable to avoid introducing edge-handling behavior
-        # that is only needed for partial region requests.
-        if xywh is None:
-            tile_col_start = 0
-            tile_col_end = max(1, math.ceil(level_width_at_slidescore / tile_size))
-            tile_row_start = 0
-            tile_row_end = max(1, math.ceil(level_height_at_slidescore / tile_size))
-            tiles = self.fetch_tiles(
-                slidescore_level,
-                int(tile_col_start),
-                int(tile_col_end),
-                int(tile_row_start),
-                int(tile_row_end),
-            )
-            full_img = self.stitch_tiles(tiles)
-            full_img = full_img[:int(level_height_at_slidescore), :int(level_width_at_slidescore)]
-            if full_img.shape[0] != h or full_img.shape[1] != w:
-                full_img = cv2.resize(full_img, (w, h), interpolation=cv2.INTER_AREA)
-            if len(full_img.shape) == 3 and full_img.shape[2] == 3:
-                full_img = cv2.cvtColor(full_img, cv2.COLOR_BGR2RGB)
-            return full_img
-
-        req_x0 = int(slidescore_x)
-        req_y0 = int(slidescore_y)
-        req_x1 = int(slidescore_x + slidescore_w)
-        req_y1 = int(slidescore_y + slidescore_h)
-
         # Intersect with valid level bounds; outside region stays black.
-        clip_x0 = max(0, min(req_x0, level_width_at_slidescore))
-        clip_y0 = max(0, min(req_y0, level_height_at_slidescore))
-        clip_x1 = max(0, min(req_x1, level_width_at_slidescore))
-        clip_y1 = max(0, min(req_y1, level_height_at_slidescore))
+        clip_x0 = max(0, min(x, level_width_at_slidescore))
+        clip_y0 = max(0, min(y, level_height_at_slidescore))
+        clip_x1 = max(0, min(x + w, level_width_at_slidescore))
+        clip_y1 = max(0, min(y + h, level_height_at_slidescore))
 
-        requested_patch = np.zeros((int(slidescore_h), int(slidescore_w), 3), dtype=np.uint8)
-        if clip_x1 > clip_x0 and clip_y1 > clip_y0:
-            tile_col_start = clip_x0 // tile_size
-            tile_col_end = math.ceil(clip_x1 / tile_size)
-            tile_row_start = clip_y0 // tile_size
-            tile_row_end = math.ceil(clip_y1 / tile_size)
+        if clip_x0 == x and clip_y0 == y and clip_x1 - clip_x0 == w and clip_y1 - clip_y0 == h:
+            # Whole request inside the level (always the case for full reads)
+            img = self._read_region_bgr(slidescore_level, clip_x0, clip_y0, clip_x1, clip_y1, tile_size)
+        else:
+            img = np.zeros((h, w, 3), dtype=np.uint8)
+            if clip_x1 > clip_x0 and clip_y1 > clip_y0:
+                patch = self._read_region_bgr(slidescore_level, clip_x0, clip_y0, clip_x1, clip_y1, tile_size)
+                dx, dy = clip_x0 - x, clip_y0 - y
+                img[dy:dy + patch.shape[0], dx:dx + patch.shape[1]] = patch
 
-            # Use core functions: fetch_tiles and stitch_tiles
-            tiles = self.fetch_tiles(
-                slidescore_level,
-                int(tile_col_start),
-                int(tile_col_end),
-                int(tile_row_start),
-                int(tile_row_end),
-            )
-            full_img = self.stitch_tiles(tiles)
+        # Convert BGR to RGB (in place, the array is ours)
+        cv2.cvtColor(img, cv2.COLOR_BGR2RGB, dst=img)
+        return img
 
-            stitched_x0 = int(tile_col_start * tile_size)
-            stitched_y0 = int(tile_row_start * tile_size)
-            src_x0 = int(clip_x0 - stitched_x0)
-            src_y0 = int(clip_y0 - stitched_y0)
-            src_x1 = src_x0 + int(clip_x1 - clip_x0)
-            src_y1 = src_y0 + int(clip_y1 - clip_y0)
-            clipped_patch = full_img[src_y0:src_y1, src_x0:src_x1]
-
-            dst_x0 = int(clip_x0 - req_x0)
-            dst_y0 = int(clip_y0 - req_y0)
-            dst_x1 = dst_x0 + clipped_patch.shape[1]
-            dst_y1 = dst_y0 + clipped_patch.shape[0]
-            requested_patch[dst_y0:dst_y1, dst_x0:dst_x1] = clipped_patch
-        full_img = requested_patch
-
-        # Resize to VALIS level dimensions if needed
-        if full_img.shape[0] != h or full_img.shape[1] != w:
-            full_img = cv2.resize(full_img, (w, h), interpolation=cv2.INTER_AREA)
-        
-        # Convert BGR to RGB if needed
-        if len(full_img.shape) == 3 and full_img.shape[2] == 3:
-            full_img = cv2.cvtColor(full_img, cv2.COLOR_BGR2RGB)
-        
-        return full_img
-    
     def slide2vips(self, level=0, xywh=None, *args, **kwargs):
         """Convert slide to pyvips.Image
         
