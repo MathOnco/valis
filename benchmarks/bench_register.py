@@ -73,6 +73,11 @@ def main():
     p.add_argument("--label", default="run")
     p.add_argument("--profile", action="store_true", help="also dump cProfile top-60 by cumtime")
     p.add_argument("--valis-kwargs", default="{}", help="JSON dict of extra Valis(...) kwargs")
+    p.add_argument("--slidescore-images", default=None,
+                   help="comma-separated SlideScore image ids; reads via SlideScoreSlideReader like production")
+    p.add_argument("--slidescore-study", type=int, default=3)
+    p.add_argument("--slidescore-host", default="https://pai.slidescore.com")
+    p.add_argument("--slidescore-key-file", default="~/valis-perf/pai_key")
     p.add_argument("--reader", default=None, help="force a slide_io reader class, e.g. BioFormatsSlideReader")
     args = p.parse_args()
 
@@ -90,8 +95,26 @@ def main():
     t0 = time.perf_counter()
     if prof:
         prof.enable()
-    reg = registration.Valis(args.src, args.out, name="bench", **extra)
     reg_kwargs = {}
+    if args.slidescore_images:
+        # Mirror registration/api.py register_slides()/_create_reader().
+        import tempfile
+        import slidescore
+        from valis import slide_io, valtils
+        key = open(os.path.expanduser(args.slidescore_key_file)).read().strip()
+        host = args.slidescore_host.rstrip("/")
+        reader_dict, img_list = {}, []
+        for iid in [int(x) for x in args.slidescore_images.split(",")]:
+            path = f"slidescore://{args.slidescore_study}/{iid}"
+            reader_dict[valtils.get_name(path)] = slide_io.SlideScoreSlideReader(
+                src_f=path, slidescore_client=slidescore.APIClient(host, key),
+                study_id=args.slidescore_study, image_id=iid, use_tiles=True, slidescore_host=host)
+            img_list.append(path)
+        reg_kwargs["reader_dict"] = reader_dict
+        reg = registration.Valis(tempfile.mkdtemp(prefix="valis_src_"), args.out, name="bench",
+                                 img_list=img_list, **extra)
+    else:
+        reg = registration.Valis(args.src, args.out, name="bench", **extra)
     if args.reader:
         from valis import slide_io
         reg_kwargs["reader_cls"] = getattr(slide_io, args.reader)
@@ -114,7 +137,7 @@ def main():
 
     result = {
         "label": args.label,
-        "src": args.src,
+        "src": args.slidescore_images and f"slidescore study {args.slidescore_study} images {args.slidescore_images}" or args.src,
         "valis_kwargs": extra,
         "reader": args.reader,
         "import_s": round(import_s, 2),
