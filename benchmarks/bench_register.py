@@ -1,13 +1,18 @@
 """Benchmark VALIS registration: per-stage wall time + accuracy metrics.
 
-Usage (from a repo/worktree root, inside the shared WSL venv):
+Usage (from a repo/worktree root):
 
-    PYTHONPATH=. ~/valis-venv/bin/python benchmarks/bench_register.py \
+    PYTHONPATH=. python benchmarks/bench_register.py \
         --src examples/example_datasets/ihc --out /tmp/bench_<name> [--profile] [--label x]
+
+    # slides on a SlideScore server, read like production (SlideScoreSlideReader)
+    PYTHONPATH=. python benchmarks/bench_register.py --slidescore-images 103,104 \
+        --slidescore-study 3 --slidescore-host https://<server> \
+        --slidescore-key-file <file with API key> --out /tmp/bench_<name>
 
 Writes <out>/bench_result.json with stage timings and registration error
 columns from the summary dataframe, so speedups can be checked for accuracy
-regressions (compare against benchmarks/baseline.json).
+regressions. The output directory is deleted first if it exists.
 """
 import argparse
 import cProfile
@@ -76,10 +81,15 @@ def main():
     p.add_argument("--slidescore-images", default=None,
                    help="comma-separated SlideScore image ids; reads via SlideScoreSlideReader like production")
     p.add_argument("--slidescore-study", type=int, default=3)
-    p.add_argument("--slidescore-host", default="https://pai.slidescore.com")
-    p.add_argument("--slidescore-key-file", default="~/valis-perf/pai_key")
+    p.add_argument("--slidescore-host", default=os.environ.get("SLIDESCORE_HOST"),
+                   help="SlideScore server URL (default: $SLIDESCORE_HOST)")
+    p.add_argument("--slidescore-key-file", default=os.environ.get("SLIDESCORE_KEY_FILE"),
+                   help="file containing the SlideScore API key (default: $SLIDESCORE_KEY_FILE)")
     p.add_argument("--reader", default=None, help="force a slide_io reader class, e.g. BioFormatsSlideReader")
     args = p.parse_args()
+    if args.slidescore_images and not (args.slidescore_host and args.slidescore_key_file):
+        p.error("--slidescore-images needs --slidescore-host and --slidescore-key-file "
+                "(or SLIDESCORE_HOST / SLIDESCORE_KEY_FILE)")
 
     if os.path.exists(args.out):
         shutil.rmtree(args.out)

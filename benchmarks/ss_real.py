@@ -55,9 +55,13 @@ def snapshot():
         return dict(COUNTS)
 
 
-def make_real_readers(image_ids, study_id=3, host="https://pai.slidescore.com",
-                      key_file="~/valis-perf/pai_key", reader_kwargs=None):
-    """{slidescore://study/id: reader}, built exactly like registration/api.py does."""
+def make_real_readers(image_ids, study_id, host=None, key_file=None, reader_kwargs=None):
+    """{slidescore://study/id: reader}, built exactly like registration/api.py does.
+
+    `host` and `key_file` default to $SLIDESCORE_HOST and $SLIDESCORE_KEY_FILE.
+    """
+    host = host or os.environ["SLIDESCORE_HOST"]
+    key_file = key_file or os.environ["SLIDESCORE_KEY_FILE"]
     import slidescore
     from valis import slide_io
 
