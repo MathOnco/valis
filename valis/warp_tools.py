@@ -1,3 +1,4 @@
+import concurrent.futures
 import multiprocessing
 from scipy.optimize import fmin_l_bfgs_b
 from scipy import ndimage, spatial
@@ -1925,14 +1926,68 @@ def smooth_dxdy(dxdy, grid_spacing_ratio=0.015, sigma_ratio=0.005,
     return np.dstack([smooth_dx, smooth_dy])
 
 
-def get_inverse_field(backwards_xy_deltas, n_inter=10):
+def _get_inverse_field_threads():
+    env = os.environ.get("VALIS_INVERSE_FIELD_THREADS")
+    if env is not None:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    return max(1, min(8, multiprocessing.cpu_count()))
+
+
+def _sitk_inverse_field(bk_dxdy_hw2, n_inter, row0=0):
+    sitk_bk_dxdy = sitk.GetImageFromArray(bk_dxdy_hw2, isVector=True)
+    if row0 != 0:
+        # Keep physical coordinates identical to those of the full field
+        sitk_bk_dxdy.SetOrigin((0.0, float(row0)))
+    sitk_fw_dxdy = sitk.IterativeInverseDisplacementField(sitk_bk_dxdy, numberOfIterations=n_inter)
+    return sitk.GetArrayFromImage(sitk_fw_dxdy)
+
+
+def get_inverse_field(backwards_xy_deltas, n_inter=10, n_threads=None):
     """
     Invert transform
+
+    SimpleITK's IterativeInverseDisplacementField is single threaded, so the
+    field is split into horizontal strips that are inverted in parallel
+    (SimpleITK releases the GIL). Every output pixel only depends on input
+    values within max|dy| + n_inter + 2 rows (the first guess samples the
+    field at p - d(p), and each iteration moves the estimate by at most one
+    pixel along one axis), so each strip is padded with a margin larger than
+    that and given the same physical origin as in the full field. The result
+    is bit-identical to inverting the whole field at once. Set the
+    environment variable VALIS_INVERSE_FIELD_THREADS=1 (or `n_threads=1`)
+    to invert the field in one piece.
     """
 
-    sitk_bk_dxdy = sitk.GetImageFromArray(np.dstack(backwards_xy_deltas),  isVector=True)
-    sitk_fw_dxdy = sitk.IterativeInverseDisplacementField(sitk_bk_dxdy, numberOfIterations=n_inter)
-    fwd_dxdy = sitk.GetArrayFromImage(sitk_fw_dxdy)
+    bk_dxdy_hw2 = np.dstack(backwards_xy_deltas)
+    if n_threads is None:
+        n_threads = _get_inverse_field_threads()
+
+    fwd_dxdy = None
+    n_rows = bk_dxdy_hw2.shape[0]
+    if n_threads > 1 and bk_dxdy_hw2.ndim == 3 and bk_dxdy_hw2.shape[2] == 2:
+        max_dy = np.max(np.abs(bk_dxdy_hw2[..., 1]))
+        if np.isfinite(max_dy):
+            margin = int(np.ceil(max_dy)) + int(n_inter) + 4
+            n_strips = min(n_threads, n_rows // max(2*margin, 64))
+            if n_strips > 1:
+                edges = np.linspace(0, n_rows, n_strips + 1).astype(int)
+
+                def _invert_strip(i):
+                    r0, r1 = edges[i], edges[i + 1]
+                    a0, a1 = max(0, r0 - margin), min(n_rows, r1 + margin)
+                    strip = np.ascontiguousarray(bk_dxdy_hw2[a0:a1])
+                    return _sitk_inverse_field(strip, n_inter, row0=a0)[r0 - a0:r1 - a0]
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_strips) as executor:
+                    strips = list(executor.map(_invert_strip, range(n_strips)))
+                fwd_dxdy = np.concatenate(strips, axis=0)
+
+    if fwd_dxdy is None:
+        fwd_dxdy = _sitk_inverse_field(bk_dxdy_hw2, n_inter)
+
     fwd_dxdy = [fwd_dxdy[..., 0], fwd_dxdy[..., 1]]
 
     return fwd_dxdy
@@ -1966,6 +2021,111 @@ def warp_xy_rigid(xy, inv_matrix):
     return dst_pts[:, :2]
 
 
+# Spline evaluation of displacement fields.
+#
+# warp_xy_non_rigid interpolates the displacement field with an interpolating
+# bicubic spline (scipy RectBivariateSpline, kx=ky=3, s=0). Fitting that spline
+# over a whole field is expensive (~0.25 s per component for a 2600x2500 field),
+# and it used to be refitted on every call even when only a handful of points
+# (e.g. 4 slide corners) were warped.
+#
+# An interpolating cubic spline is global, but the influence of a data value on
+# the spline decays by a factor of ~0.27 per knot. Fitting on a window that
+# extends _NR_SPLINE_MARGIN grid points beyond the query points therefore gives
+# the same interpolant as the full fit (the boundary effect is ~0.27**32 ~ 1e-18
+# relative, i.e. below float64 rounding). Knots inside the window coincide with
+# the full-field knots, and windows touching the field border reuse the
+# original bbox, so the border behaviour (incl. clamping of points outside the
+# bbox) is unchanged. When the windows would cover most of the field, a single
+# full fit is done instead, and when the points are clustered a single window
+# around their bounding box is used.
+_NR_SPLINE_TILE = 64
+_NR_SPLINE_MARGIN = 32
+_NR_SPLINE_FULL_FIT_FRAC = 0.9
+_NR_SPLINE_TILE_OVERHEAD = 20000
+
+
+def _fit_eval_spline_window(dx, dy, r0, r1, c0, c1, shape_rc, qr, qc):
+    """Fit splines on rows [r0, r1) and cols [c0, c1) of the field and evaluate at (qr, qc)."""
+    n_r, n_c = shape_rc
+    bbox = [0 if r0 == 0 else r0,
+            n_r if r1 == n_r else r1 - 1,
+            0 if c0 == 0 else c0,
+            n_c if c1 == n_c else c1 - 1]
+    grid_r = np.arange(r0, r1)
+    grid_c = np.arange(c0, c1)
+    if (r0, r1, c0, c1) == (0, n_r, 0, n_c):
+        # Full fit: pass the field unsliced, exactly as the original implementation did
+        win_dx, win_dy = dx, dy
+    else:
+        win_dx, win_dy = dx[r0:r1, c0:c1], dy[r0:r1, c0:c1]
+    interp_dx = RectBivariateSpline(grid_r, grid_c, win_dx, bbox=bbox)
+    interp_dy = RectBivariateSpline(grid_r, grid_c, win_dy, bbox=bbox)
+
+    return interp_dx(qr, qc, grid=False), interp_dy(qr, qc, grid=False)
+
+
+def _eval_displacement_spline(dx, dy, qr, qc, shape_rc):
+    """Evaluate the bicubic interpolating spline of (dx, dy) at rows `qr` and cols `qc`.
+
+    Equivalent to fitting RectBivariateSpline over the whole field with
+    bbox=[0, n_rows, 0, n_cols], but only fits windows around the query points.
+    """
+    n_r, n_c = int(shape_rc[0]), int(shape_rc[1])
+    n_pts = len(qr)
+    tile = _NR_SPLINE_TILE
+    margin = _NR_SPLINE_MARGIN
+    small_field = n_r <= tile + 2*margin or n_c <= tile + 2*margin
+    if n_pts == 0 or small_field or dx.shape[0] != n_r or dx.shape[1] != n_c:
+        return _fit_eval_spline_window(dx, dy, 0, n_r, 0, n_c, (n_r, n_c), qr, qc)
+
+    # Points outside the bbox are clamped by fitpack, so bin the clamped positions
+    n_tr = int(np.ceil(n_r/tile))
+    n_tc = int(np.ceil(n_c/tile))
+    with np.errstate(invalid="ignore"):
+        tr = np.clip(np.floor(np.clip(qr, 0, n_r)/tile), 0, n_tr - 1)
+        tc = np.clip(np.floor(np.clip(qc, 0, n_c)/tile), 0, n_tc - 1)
+    finite = np.isfinite(tr) & np.isfinite(tc)
+    if not np.all(finite):
+        # Let fitpack handle non-finite points exactly as before
+        return _fit_eval_spline_window(dx, dy, 0, n_r, 0, n_c, (n_r, n_c), qr, qc)
+
+    tile_id = tr.astype(np.int64)*n_tc + tc.astype(np.int64)
+    uniq_tiles, inverse = np.unique(tile_id, return_inverse=True)
+
+    # Pick the cheapest of: one window per occupied tile, one window around the
+    # bounding box of all points, or the full field. Costs are in fitted grid points
+    # (plus a per-fit overhead for the tiles).
+    full_cost = n_r*n_c
+    tiles_cost = len(uniq_tiles)*((tile + 2*margin + 1)**2 + _NR_SPLINE_TILE_OVERHEAD)
+    cr = np.clip(qr, 0, n_r)
+    cc = np.clip(qc, 0, n_c)
+    b_r0 = max(0, int(np.floor(cr.min())) - margin)
+    b_r1 = min(n_r, int(np.ceil(cr.max())) + 1 + margin)
+    b_c0 = max(0, int(np.floor(cc.min())) - margin)
+    b_c1 = min(n_c, int(np.ceil(cc.max())) + 1 + margin)
+    bbox_cost = (b_r1 - b_r0)*(b_c1 - b_c0)
+    if tiles_cost >= min(bbox_cost, _NR_SPLINE_FULL_FIT_FRAC*full_cost):
+        if bbox_cost < _NR_SPLINE_FULL_FIT_FRAC*full_cost:
+            return _fit_eval_spline_window(dx, dy, b_r0, b_r1, b_c0, b_c1, (n_r, n_c), qr, qc)
+        return _fit_eval_spline_window(dx, dy, 0, n_r, 0, n_c, (n_r, n_c), qr, qc)
+
+    out_dx = np.empty(n_pts, dtype=float)
+    out_dy = np.empty(n_pts, dtype=float)
+    for i, t_id in enumerate(uniq_tiles):
+        idx = np.where(inverse == i)[0]
+        t_r, t_c = divmod(int(t_id), n_tc)
+        r0 = max(0, t_r*tile - margin)
+        r1 = min(n_r, (t_r + 1)*tile + 1 + margin)
+        c0 = max(0, t_c*tile - margin)
+        c1 = min(n_c, (t_c + 1)*tile + 1 + margin)
+        w_dx, w_dy = _fit_eval_spline_window(dx, dy, r0, r1, c0, c1, (n_r, n_c), qr[idx], qc[idx])
+        out_dx[idx] = w_dx
+        out_dy[idx] = w_dy
+
+    return out_dx, out_dy
+
+
 def warp_xy_non_rigid(xy, dxdy, displacement_shape_rc=None):
 
     single_pt = xy.ndim == 1
@@ -1975,15 +2135,11 @@ def warp_xy_non_rigid(xy, dxdy, displacement_shape_rc=None):
     if displacement_shape_rc is None:
         displacement_shape_rc = dxdy[0].shape
 
-    bbox = [0, displacement_shape_rc[0], 0, displacement_shape_rc[1]]
-    grid_r = np.arange(displacement_shape_rc[0])
-    grid_c = np.arange(displacement_shape_rc[1])
-
-    interp_dx = RectBivariateSpline(grid_r, grid_c, dxdy[0], bbox=bbox)
-    interp_dy = RectBivariateSpline(grid_r, grid_c, dxdy[1], bbox=bbox)
-
-    nr_x = xy[:, 0] + interp_dx(xy[:, 1], xy[:, 0], grid=False)
-    nr_y = xy[:, 1] + interp_dy(xy[:, 1], xy[:, 0], grid=False)
+    dx = np.asarray(dxdy[0])
+    dy = np.asarray(dxdy[1])
+    shift_x, shift_y = _eval_displacement_spline(dx, dy, xy[:, 1], xy[:, 0], displacement_shape_rc)
+    nr_x = xy[:, 0] + shift_x
+    nr_y = xy[:, 1] + shift_y
 
     nr_xy = np.dstack([nr_x, nr_y])[0]
     if single_pt:

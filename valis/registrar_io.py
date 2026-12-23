@@ -106,23 +106,61 @@ def _normalize_bk_dxdy_array(bk_dxdy: Any) -> Optional[np.ndarray]:
         return None
 
 
-def _compute_overlap_bbox_at_level(
-    slides: List[Any],
+def _slide_corners_xy(slide: Any, zoom_level: int) -> np.ndarray:
+    src_w, src_h = slide.slide_dimensions_wh[zoom_level]
+    return np.array(
+        [
+            [0.0, 0.0],
+            [float(src_w), 0.0],
+            [float(src_w), float(src_h)],
+            [0.0, float(src_h)],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _warp_corners_uncropped(slide: Any, xy: np.ndarray, zoom_level: int, fwd_dxdy: Any) -> np.ndarray:
+    """Same result as ``slide.warp_xy(xy, slide_level=zoom_level, pt_level=zoom_level, crop=False)``,
+    but with a precomputed (padded) forward displacement field.
+
+    ``Slide.fwd_dxdy`` pads the displacement field on every access, which used to
+    dominate the cost of computing overlap boxes for all slides and levels.
+    """
+    from valis import warp_tools
+
+    pt_dim_rc = np.asarray(slide.slide_dimensions_wh[zoom_level])[::-1]
+    if zoom_level != 0:
+        aligned_slide_shape = slide.val_obj.get_aligned_slide_shape(zoom_level)
+    else:
+        aligned_slide_shape = slide.aligned_slide_shape_rc
+
+    return warp_tools.warp_xy(
+        xy,
+        M=slide.M,
+        transformation_src_shape_rc=slide.processed_img_shape_rc,
+        transformation_dst_shape_rc=slide.reg_img_shape_rc,
+        src_shape_rc=pt_dim_rc,
+        dst_shape_rc=aligned_slide_shape,
+        fwd_dxdy=fwd_dxdy,
+    )
+
+
+_NO_FWD_DXDY = object()
+
+
+def _slide_bbox_at_level(
+    slide: Any,
     zoom_level: int,
     non_rigid: bool = True,
+    fwd_dxdy: Any = _NO_FWD_DXDY,
 ) -> Optional[Tuple[int, int, int, int]]:
-    x0, y0, x1, y1 = None, None, None, None
-    for slide in slides:
-        src_w, src_h = slide.slide_dimensions_wh[zoom_level]
-        src_corners_xy = np.array(
-            [
-                [0.0, 0.0],
-                [float(src_w), 0.0],
-                [float(src_w), float(src_h)],
-                [0.0, float(src_h)],
-            ],
-            dtype=np.float32,
+    """Bounding box (x0, y0, x1, y1) of the slide's warped corners, or None if none are finite."""
+    src_corners_xy = _slide_corners_xy(slide, zoom_level)
+    if fwd_dxdy is not _NO_FWD_DXDY:
+        reg_corners_xy = _warp_corners_uncropped(
+            slide, src_corners_xy, zoom_level, fwd_dxdy if non_rigid else None
         )
+    else:
         reg_corners_xy = slide.warp_xy(
             src_corners_xy,
             slide_level=zoom_level,
@@ -130,15 +168,26 @@ def _compute_overlap_bbox_at_level(
             non_rigid=non_rigid,
             crop=False,
         )
-        if not np.any(np.isfinite(reg_corners_xy)):
+    if not np.any(np.isfinite(reg_corners_xy)):
+        return None
+    if np.any(~np.isfinite(reg_corners_xy)):
+        finite = np.isfinite(reg_corners_xy)
+        reg_corners_xy = np.where(finite, reg_corners_xy, np.nan)
+    bx0 = int(np.floor(np.nanmin(reg_corners_xy[:, 0])))
+    by0 = int(np.floor(np.nanmin(reg_corners_xy[:, 1])))
+    bx1 = int(np.ceil(np.nanmax(reg_corners_xy[:, 0])))
+    by1 = int(np.ceil(np.nanmax(reg_corners_xy[:, 1])))
+    return (bx0, by0, bx1, by1)
+
+
+def _intersect_bboxes(
+    bboxes: List[Optional[Tuple[int, int, int, int]]],
+) -> Optional[Tuple[int, int, int, int]]:
+    x0, y0, x1, y1 = None, None, None, None
+    for bbox in bboxes:
+        if bbox is None:
             continue
-        if np.any(~np.isfinite(reg_corners_xy)):
-            finite = np.isfinite(reg_corners_xy)
-            reg_corners_xy = np.where(finite, reg_corners_xy, np.nan)
-        bx0 = int(np.floor(np.nanmin(reg_corners_xy[:, 0])))
-        by0 = int(np.floor(np.nanmin(reg_corners_xy[:, 1])))
-        bx1 = int(np.ceil(np.nanmax(reg_corners_xy[:, 0])))
-        by1 = int(np.ceil(np.nanmax(reg_corners_xy[:, 1])))
+        bx0, by0, bx1, by1 = bbox
         if x0 is None:
             x0, y0, x1, y1 = bx0, by0, bx1, by1
         else:
@@ -151,14 +200,35 @@ def _compute_overlap_bbox_at_level(
     return (x0, y0, x1, y1)
 
 
+def _compute_overlap_bbox_at_level(
+    slides: List[Any],
+    zoom_level: int,
+    non_rigid: bool = True,
+) -> Optional[Tuple[int, int, int, int]]:
+    return _intersect_bboxes(
+        [_slide_bbox_at_level(slide, zoom_level, non_rigid=non_rigid) for slide in slides]
+    )
+
+
 def _compute_overlap_bboxes(valis: Any, non_rigid: bool = True) -> Dict[str, Optional[List[int]]]:
     slides = list(valis.slide_dict.values())
     if not slides:
         return {}
     max_level = min(max(0, len(s.slide_dimensions_wh) - 1) for s in slides)
+    levels = list(range(max_level + 1))
+    # Slide.fwd_dxdy pads the displacement field on every access, so fetch it once
+    # per slide (one slide at a time to bound memory) and warp all levels with it.
+    # Per-slide boxes are then intersected per level, exactly as before.
+    per_slide: List[List[Optional[Tuple[int, int, int, int]]]] = []
+    for slide in slides:
+        fwd_dxdy = slide.fwd_dxdy if non_rigid else None
+        per_slide.append(
+            [_slide_bbox_at_level(slide, level, non_rigid=non_rigid, fwd_dxdy=fwd_dxdy) for level in levels]
+        )
+        del fwd_dxdy
     out: Dict[str, Optional[List[int]]] = {}
-    for level in range(max_level + 1):
-        bbox = _compute_overlap_bbox_at_level(slides, level, non_rigid=non_rigid)
+    for i, level in enumerate(levels):
+        bbox = _intersect_bboxes([boxes[i] for boxes in per_slide])
         out[str(level)] = list(bbox) if bbox is not None else None
     return out
 
