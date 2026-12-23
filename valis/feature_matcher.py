@@ -10,6 +10,8 @@ from sklearn import metrics
 from sklearn.metrics.pairwise import pairwise_kernels
 from skimage import transform
 import traceback
+from kornia.feature.lightglue import CrossBlock as _KorniaCrossBlock
+import threading
 
 from . import warp_tools, valtils, feature_detectors
 from .superglue_models import matching, superglue, superpoint
@@ -57,6 +59,58 @@ DEFAULT_RANSAC = 7
 
 DEFAULT_FD = feature_detectors.VggFD
 ROTATION_ESTIMATOR_FD = feature_detectors.VggFD
+
+_LAZY_MODEL_LOCK = threading.RLock()
+"""Guards lazy construction of torch models shared between threads"""
+
+
+class _SDPACrossBlock(_KorniaCrossBlock):
+    """kornia LightGlue `CrossBlock` whose forward pass uses
+    `torch.nn.functional.scaled_dot_product_attention` on CPU.
+
+    On CPU, kornia computes bidirectional cross-attention with `einsum` and
+    materializes the full (heads, N, M) similarity matrix plus two softmaxed
+    copies of it. This computes exactly the same quantities
+    (softmax(q0 k1^T / sqrt(d)) v1 and softmax(q1 k0^T / sqrt(d)) v0) with a
+    fused, memory-efficient kernel. Matches are the same; only floating-point
+    rounding may differ. Uses kornia's implementation when a mask is given or
+    when not on CPU (on CUDA kornia already uses flash attention).
+    Existing `CrossBlock` instances are converted by `_use_sdpa_cross_attention`.
+    """
+
+    def forward(self, x0, x1, mask=None):
+        if mask is not None or x0.device.type != "cpu":
+            return super().forward(x0, x1, mask)
+
+        qk0, qk1 = self.map_(self.to_qk, x0, x1)
+        v0, v1 = self.map_(self.to_v, x0, x1)
+        qk0, qk1, v0, v1 = (t.unflatten(-1, (self.heads, -1)).transpose(1, 2) for t in (qk0, qk1, v0, v1))
+        m0 = torch.nn.functional.scaled_dot_product_attention(qk0, qk1, v1)
+        m1 = torch.nn.functional.scaled_dot_product_attention(qk1, qk0, v0)
+        m0, m1 = self.map_(lambda t: t.transpose(1, 2).flatten(start_dim=-2), m0, m1)
+        m0, m1 = self.map_(self.to_out, m0, m1)
+        x0 = x0 + self.ffn(torch.cat([x0, m0], -1))
+        x1 = x1 + self.ffn(torch.cat([x1, m1], -1))
+
+        return x0, x1
+
+
+def _use_sdpa_cross_attention(lg_matcher):
+    """Make the cross-attention blocks of a kornia LightGlue(Matcher) instance use
+    `_SDPACrossBlock.forward`. Only affects this instance, and stays picklable.
+    Returns the number of converted blocks.
+    """
+    if not hasattr(torch.nn.functional, "scaled_dot_product_attention"):
+        return 0
+
+    n_patched = 0
+    for m in lg_matcher.modules():
+        if type(m) is _KorniaCrossBlock:
+            m.__class__ = _SDPACrossBlock
+            n_patched += 1
+
+    return n_patched
+
 
 def convert_distance_to_similarity(d, n_features=64):
     """
@@ -1282,10 +1336,20 @@ class LightGlueMatcher(Matcher):
     """
     def __init__(self, feature_detector=None,
                  match_filter_method=DEFAULT_MATCH_FILTER, ransac_thresh=DEFAULT_RANSAC,
-                 device=None, *args, **kwargs):
+                 device=None, fast_cpu_attention=True, *args, **kwargs):
         """
         Parameters
         ----------
+        fast_cpu_attention : bool
+            If True, LightGlue's cross-attention is computed with
+            `torch.nn.functional.scaled_dot_product_attention` when running on CPU,
+            which is mathematically identical to kornia's einsum implementation but
+            much faster and uses far less memory. Set to False to use kornia's
+            implementation unchanged.
+
+        Notes
+        -----
+        The LightGlue weights are loaded lazily, the first time `lg_matcher` is used.
         """
 
         if device is None:
@@ -1296,13 +1360,38 @@ class LightGlueMatcher(Matcher):
         self.ransac_thresh = ransac_thresh
         self.metric_type = "distance"
         self.rotation_invariant = False
+        self.fast_cpu_attention = fast_cpu_attention
 
         self._feature_detector = None
         self.feature_name = None
         self.metric_name = None
-        self.lg_matcher = None
+        self._lg_matcher = None
         if feature_detector is not None:
             self.feature_detector = feature_detector
+
+    def get_lg_matcher(self):
+        if self.__dict__.get("_lg_matcher") is None and self.__dict__.get("_feature_detector") is not None:
+            with _LAZY_MODEL_LOCK:
+                if self.__dict__.get("_lg_matcher") is None:
+                    lg_matcher = kornia.feature.LightGlueMatcher(self._feature_detector.light_glue_feature_name).eval().to(self.device)
+                    if getattr(self, "fast_cpu_attention", True):
+                        _use_sdpa_cross_attention(lg_matcher)
+                    self._lg_matcher = lg_matcher
+
+        return self.__dict__.get("_lg_matcher")
+
+    def set_lg_matcher(self, lg_matcher):
+        self._lg_matcher = lg_matcher
+
+    lg_matcher = property(fget=get_lg_matcher,
+                          fset=set_lg_matcher,
+                          doc="kornia LightGlueMatcher. Created on first use, with weights for the current feature detector")
+
+    def __setstate__(self, state):
+        # Pickles made before `lg_matcher` became lazy store it under "lg_matcher"
+        if "lg_matcher" in state:
+            state["_lg_matcher"] = state.pop("lg_matcher")
+        self.__dict__.update(state)
 
     def get_fd(self):
         return self._feature_detector
@@ -1318,7 +1407,7 @@ class LightGlueMatcher(Matcher):
         self._feature_detector = feature_detector
         self.feature_name = feature_detector.__class__.__name__
         self.metric_name = feature_detector.light_glue_feature_name
-        self.lg_matcher = kornia.feature.LightGlueMatcher(feature_detector.light_glue_feature_name).eval().to(self.device)
+        self._lg_matcher = None  # Created with the matching weights on first use
 
     feature_detector = property(fget=get_fd,
                                 fset=set_fd,
@@ -1448,8 +1537,10 @@ class LightGlueMatcher(Matcher):
             rot_tform = transform.SimilarityTransform()
             r_hw2 = warp_tools.get_shape(img2)[0:2]
 
-        t_kp2 = torch.from_numpy(kp2_xy).to(self.device)
-        t_desc2 = torch.from_numpy(desc2).to(self.device)
+        # Use the features of the (possibly rotated) moving image. Previously this used kp2_xy/desc2,
+        # which are None when the features are detected here.
+        t_kp2 = torch.from_numpy(r_kp2).to(self.device)
+        t_desc2 = torch.from_numpy(r_desc2).to(self.device)
 
         with torch.inference_mode():
             lafs2 = kornia.feature.laf_from_center_scale_ori(t_kp2[None], torch.ones(1, len(t_kp2), 1, 1, device=self.device))

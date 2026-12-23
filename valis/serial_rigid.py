@@ -43,6 +43,47 @@ FINALIZING_MSG = "Finalizing"
 msg_list = [DENOISE_MSG, FEATURE_MSG, MATCHING_MSG, TRANSFORM_MSG, FINALIZING_MSG, OPTIMIZING_MSG]
 DENOISE_MSG, FEATURE_MSG, MATCHING_MSG, TRANSFORM_MSG, FINALIZING_MSG, OPTIMIZING_MSG = valtils.pad_strings(msg_list)
 
+# Max number of threads used to run independent feature detection / matching jobs
+# (e.g. one per image or image pair) concurrently. None = one per job, capped by the
+# number of available CPUs. 1 = serial (original behaviour).
+RIGID_N_WORKERS = int(os.environ["VALIS_RIGID_N_WORKERS"]) if os.environ.get("VALIS_RIGID_N_WORKERS") else None
+
+
+def _thread_map(fxn, items, n_workers):
+    """Map `fxn` over `items` using `n_workers` threads, preserving order."""
+    items = list(items)
+    if n_workers <= 1 or len(items) <= 1:
+        return [fxn(x) for x in items]
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        return list(pool.map(fxn, items))
+
+
+class _torch_thread_budget(object):
+    """Context manager that splits torch's intra-op threads between `n_jobs` concurrent jobs,
+    so that running several torch models in parallel threads does not oversubscribe the CPU.
+    Yields the number of worker threads to use. Restores the previous setting on exit.
+    """
+
+    def __init__(self, n_jobs):
+        self.n_jobs = max(1, int(n_jobs))
+
+    def __enter__(self):
+        self.prev_threads = torch.get_num_threads()
+        n_cpu = max(1, valtils.get_ncpus_available())
+        n_workers = self.n_jobs if RIGID_N_WORKERS is None else max(1, RIGID_N_WORKERS)
+        n_workers = max(1, min(n_workers, self.n_jobs, n_cpu))
+        if n_workers > 1:
+            torch.set_num_threads(max(1, self.prev_threads // n_workers))
+
+        return n_workers
+
+    def __exit__(self, *args):
+        torch.set_num_threads(self.prev_threads)
+        return False
+
+
 def get_image_files(img_dir, imgs_ordered=False):
     """Get images filenames in img_dir
 
@@ -509,6 +550,8 @@ class SerialRigidRegistrar(object):
         out_shape = (max_dist, max_dist)
         img_obj_list = [None] * self.size
 
+        # NOTE: detection is kept serial. Running OpenCV's BRISK+VGG detector (the default)
+        # from several threads was slower and changed the results.
         for i in tqdm(range(self.size), desc=FEATURE_MSG, unit="image", leave=None):
             img_f = self.img_file_list[i]
             img = sorted_img_list[i]
@@ -611,16 +654,19 @@ class SerialRigidRegistrar(object):
 
         """
 
-        def match_img_obj(i, matcher_obj, keep_unfiltered, valis_obj):
+        # Parallelize over pairs, not images, so that the work is balanced
+        # (image i has size - i - 1 pairs to match)
+        def match_img_obj(ij, matcher_obj, keep_unfiltered, valis_obj):
+            i, j = ij
             img_obj_1 = self.img_obj_list[i]
-            for j in np.arange(i+1, self.size):
-                img_obj_2 = self.img_obj_list[j]
-                self.match_img_obj_pairs(img_obj_1, img_obj_2, matcher_obj, keep_unfiltered=keep_unfiltered, valis_obj=valis_obj)
+            img_obj_2 = self.img_obj_list[j]
+            self.match_img_obj_pairs(img_obj_1, img_obj_2, matcher_obj, keep_unfiltered=keep_unfiltered, valis_obj=valis_obj)
 
         match_adj_fxn = functools.partial(match_img_obj, matcher_obj=matcher_obj, keep_unfiltered=keep_unfiltered, valis_obj=valis_obj)
 
+        pairs = [(i, j) for i in range(self.size) for j in range(i+1, self.size)]
         n_cpu = valtils.get_ncpus_available() - 1
-        res = pqdm(range(self.size), match_adj_fxn, n_jobs=n_cpu, desc=MATCHING_MSG, unit="image", leave=None)
+        res = pqdm(pairs, match_adj_fxn, n_jobs=max(1, min(n_cpu, len(pairs))), desc=MATCHING_MSG, unit="pair", leave=None)
 
     def get_common_desc(self, current_img_obj, neighbor_obj, nf_kp_idx):
         """Get descriptors that correspond to filtered neighbor points
@@ -819,9 +865,10 @@ class SerialRigidRegistrar(object):
 
         """
 
-        ref_img_obj = self.img_obj_list[self.reference_img_idx]
-        ref_img = self.get_fd_detection_img(ref_img_obj, feature_detector=matcher_obj.feature_detector, valis_obj=valis_obj)
-        ref_kp, ref_desc = matcher_obj.feature_detector.detect_and_compute(ref_img)
+        fd = matcher_obj.feature_detector
+        ref_idx = self.reference_img_idx
+        ref_img_obj = self.img_obj_list[ref_idx]
+        ref_img = self.get_fd_detection_img(ref_img_obj, feature_detector=fd, valis_obj=valis_obj)
 
         # Need existing matches to estimate rotation. Will dictionaries below to update matches once complete
         updated_matches12 = {img_obj.name: {} for img_obj in self.img_obj_list}
@@ -829,27 +876,16 @@ class SerialRigidRegistrar(object):
         updated_filtered_matches12 = {img_obj.name: {} for img_obj in self.img_obj_list}
         updated_filtered_matches21 = {img_obj.name: {} for img_obj in self.img_obj_list}
 
-        updated_kp = {ref_img_obj.name: ref_kp}
-        updated_desc = {ref_img_obj.name: ref_desc}
-
-        for moving_idx, fixed_idx in tqdm(self.iter_order, desc=REMATCHING_MSG, unit="image", leave=None):
-
+        # Step 1: estimate the rotation of each moving image (cheap, but serial because
+        # each estimate depends on the rotation of the image it is aligned to).
+        rot_M = {ref_idx: np.eye(3)}
+        rot_imgs = {ref_idx: ref_img}
+        for moving_idx, fixed_idx in self.iter_order:
             img_obj = self.img_obj_list[moving_idx]
             prev_img_obj = self.img_obj_list[fixed_idx]
+            prev_M = rot_M[fixed_idx]
 
-            detect_img = self.get_fd_detection_img(img_obj, feature_detector=matcher_obj.feature_detector, valis_obj=valis_obj)
-
-            if fixed_idx == self.reference_img_idx:
-                prev_img = ref_img
-                prev_kp = ref_kp
-                prev_desc = ref_desc
-                prev_M = np.eye(3)
-                prev_detect_img = ref_img
-
-            if matcher_obj.match_filter_method == GMS_NAME:
-                filter_kwargs = {"img1_shape":prev_img_obj.image.shape[0:2], "img2_shape": img_obj.image.shape[0:2]}
-            else:
-                filter_kwargs = {}
+            detect_img = self.get_fd_detection_img(img_obj, feature_detector=fd, valis_obj=valis_obj)
 
             if hasattr(matcher_obj, "estimate_rotation"):
                 og_match_info21 = prev_img_obj.match_dict[img_obj]
@@ -877,7 +913,7 @@ class SerialRigidRegistrar(object):
 
                     M = M @ T
 
-                if matcher_obj.feature_detector.rgb and valis_obj is not None:
+                if fd.rgb and valis_obj is not None:
                     slide_obj = valis_obj.get_slide(img_obj.name)
                     bg_color = slide_obj.bg_color
                 else:
@@ -886,21 +922,48 @@ class SerialRigidRegistrar(object):
                 rotated_img = warp_tools.warp_img(detect_img, M=M, out_shape_rc=warped_shape_rc, bg_color=bg_color)
 
             else:
-
                 rotated_img = detect_img
                 M = np.eye(3)
 
-            rot_kp, rot_desc = matcher_obj.feature_detector.detect_and_compute(rotated_img)
+            rot_M[moving_idx] = M
+            rot_imgs[moving_idx] = rotated_img
+
+        # Step 2: detect features once per (rotated) image, in parallel.
+        # Step 3: match each (fixed, moving) pair, in parallel.
+        # Each image's features are computed exactly once and reused for both of its pairs.
+        det_order = [ref_idx] + [m for m, _ in self.iter_order]
+        with _torch_thread_budget(len(det_order)) as n_workers:
+            det_res = _thread_map(lambda i: fd.detect_and_compute(rot_imgs[i]), det_order, n_workers)
+        rot_feats = dict(zip(det_order, det_res))
+
+        def _match_pair(pair):
+            moving_idx, fixed_idx = pair
+            prev_kp, prev_desc = rot_feats[fixed_idx]
+            rot_kp, rot_desc = rot_feats[moving_idx]
+            return matcher_obj.match_images(img1=rot_imgs[fixed_idx], img2=rot_imgs[moving_idx],
+                                            desc1=prev_desc, kp1_xy=prev_kp,
+                                            desc2=rot_desc, kp2_xy=rot_kp)
+
+        with _torch_thread_budget(len(self.iter_order)) as n_workers:
+            match_res = _thread_map(_match_pair, list(self.iter_order), n_workers)
+
+        ref_kp, ref_desc = rot_feats[ref_idx]
+        updated_kp = {ref_img_obj.name: ref_kp}
+        updated_desc = {ref_img_obj.name: ref_desc}
+
+        for (moving_idx, fixed_idx), res in zip(self.iter_order, match_res):
+            img_obj = self.img_obj_list[moving_idx]
+            prev_img_obj = self.img_obj_list[fixed_idx]
+            M = rot_M[moving_idx]
+            prev_M = rot_M[fixed_idx]
+            rot_kp, rot_desc = rot_feats[moving_idx]
+
             kp_in_og = warp_tools.warp_xy(rot_kp, np.linalg.inv(M))
 
             updated_kp[img_obj.name] = kp_in_og
             updated_desc[img_obj.name] = rot_desc
 
-
-            match_info12, filtered_match_info12, match_info21, filtered_match_info21 = \
-                matcher_obj.match_images(img1=prev_img, img2=rotated_img,
-                                         desc1=prev_desc, kp1_xy=prev_kp,
-                                         desc2=rot_desc, kp2_xy=rot_kp)
+            match_info12, filtered_match_info12, match_info21, filtered_match_info21 = res
 
             # Update match info keypoints to their location in original, unrotated image
             prev_matched_kp_in_og = warp_tools.warp_xy(match_info12.matched_kp1_xy, M=np.linalg.inv(prev_M))
@@ -924,15 +987,6 @@ class SerialRigidRegistrar(object):
             if keep_unfiltered:
                 updated_matches12[prev_img_obj.name][img_obj.name] = match_info12
                 updated_matches21[img_obj.name][prev_img_obj.name] = match_info21
-
-
-            # Update for next step. Use rotated info
-            prev_img_obj = img_obj
-            prev_img = rotated_img
-            prev_detect_img = detect_img
-            prev_kp = rot_kp
-            prev_desc = rot_desc
-            prev_M = M
 
         def _estimate_error(kp1, kp2):
             error_estimator = transform.SimilarityTransform()

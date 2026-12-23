@@ -15,6 +15,7 @@ from skimage import feature, exposure
 from skimage import color as skcolor
 import numpy as np
 import traceback
+import threading
 from kornia.feature import DISK, DeDoDe
 from . import valtils
 from . import warp_tools
@@ -24,6 +25,9 @@ from .superglue_models import superpoint
 
 DEFAULT_FEATURE_DETECTOR = cv2.BRISK_create()
 """The default OpenCV feature detector"""
+
+_LAZY_MODEL_LOCK = threading.RLock()
+"""Guards lazy loading of torch model weights shared between threads"""
 
 MAX_FEATURES = 7500
 
@@ -575,12 +579,33 @@ class DiskFD(KorniaFD):
         if device is None:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.device = device
-        self.disk = kp_detector.from_pretrained('depth').eval().to(self.device)
+        self._model_cls = kp_detector
+        self._disk = None  # Weights are loaded on first use, see `disk`
         self.kp_descriptor_name = kp_detector.__name__
         self.kp_detector_name = kp_descriptor.__name__
         self.light_glue_feature_name = "disk"
         self.num_features = num_features
         self.quant_img = quant_image
+
+    def get_disk(self):
+        if self.__dict__.get("_disk") is None:
+            with _LAZY_MODEL_LOCK:
+                if self.__dict__.get("_disk") is None:
+                    model_cls = self.__dict__.get("_model_cls", DISK)
+                    self._disk = model_cls.from_pretrained('depth').eval().to(self.device)
+
+        return self._disk
+
+    def set_disk(self, disk):
+        self._disk = disk
+
+    disk = property(fget=get_disk, fset=set_disk, doc="DISK model. Weights are loaded on first use")
+
+    def __setstate__(self, state):
+        # Pickles made before the model became lazy store it under "disk"
+        if "disk" in state:
+            state["_disk"] = state.pop("disk")
+        self.__dict__.update(state)
 
     def _detect_and_compute(self, image, *args, **kwargs):
         """Detect the features in the image
@@ -630,12 +655,33 @@ class DeDoDeFD(KorniaFD):
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.device = device
         self.quant_image = quant_image
-        amp_dtype = torch.float16 if device == "cuda" else torch.float
-        self.dedode = kp_detector.from_pretrained(amp_dtype=amp_dtype).eval().to(self.device)
+        self._model_cls = kp_detector
+        self._dedode = None  # Weights are loaded on first use, see `dedode`
         self.kp_descriptor_name = kp_detector.__name__
         self.kp_detector_name = kp_descriptor.__name__
         self.light_glue_feature_name = "dedodeg"
         self.num_features = num_features
+
+    def get_dedode(self):
+        if self.__dict__.get("_dedode") is None:
+            with _LAZY_MODEL_LOCK:
+                if self.__dict__.get("_dedode") is None:
+                    model_cls = self.__dict__.get("_model_cls", DeDoDe)
+                    amp_dtype = torch.float16 if self.device == "cuda" else torch.float
+                    self._dedode = model_cls.from_pretrained(amp_dtype=amp_dtype).eval().to(self.device)
+
+        return self._dedode
+
+    def set_dedode(self, dedode):
+        self._dedode = dedode
+
+    dedode = property(fget=get_dedode, fset=set_dedode, doc="DeDoDe model. Weights are loaded on first use")
+
+    def __setstate__(self, state):
+        # Pickles made before the model became lazy store it under "dedode"
+        if "dedode" in state:
+            state["_dedode"] = state.pop("dedode")
+        self.__dict__.update(state)
 
     def _detect_and_compute(self, image, *args, **kwargs):
         """Detect the features in the image
