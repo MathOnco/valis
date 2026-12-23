@@ -203,15 +203,30 @@ def find_shared_components(slides, params=None):
                 links = set()
                 for (p, q), cnt in zip(pairs, counts):
                     if cnt >= prm["min_edge"]:
+                        uf.union((a, int(p)), (b, int(q)))
                         links.add((int(p), int(q)))
-                # one model == one rigid body: everything it links moves together (e.g. biopsy fragments)
-                body = [(a, p) for p, _ in links] + [(b, q) for _, q in links]
-                for nd in body[1:]:
-                    uf.union(body[0], nd)
                 pm.append((M, links))
             pair_models[(a, b)] = pm
 
     nodes = [(nm, c) for nm in names for c in range(1, info[nm]["n"] + 1)]
+
+    # Merge clusters that move together (same RANSAC model) in most slide pairs where both are seen,
+    # e.g. fragments of one biopsy. A control that only coincidentally shares a model is not merged.
+    together, apart = {}, {}
+    for (a, b), pm in pair_models.items():
+        roots_per_model = [{uf.find((a, p)) for p, _ in links} for _, links in pm]
+        seen = sorted(set().union(*roots_per_model)) if roots_per_model else []
+        for i_x, x in enumerate(seen):
+            for y in seen[i_x + 1:]:
+                key = (x, y)
+                if any(x in r and y in r for r in roots_per_model):
+                    together[key] = together.get(key, 0) + 1
+                else:
+                    apart[key] = apart.get(key, 0) + 1
+    for (x, y), n_t in together.items():
+        if n_t > apart.get((x, y), 0):
+            uf.union(x, y)
+
     clusters = {}
     for nd in nodes:
         clusters.setdefault(uf.find(nd), set()).add(nd)
@@ -255,9 +270,13 @@ def find_shared_components(slides, params=None):
     for nm in names:
         own_kept = {c for (s, c) in kept_nodes if s == nm}
         if not own_kept:
-            # slide not connected to the main tissue: leave untouched
-            info[nm]["keep"] = set(range(1, info[nm]["n"] + 1))
-            info[nm]["reason"] = "unmatched slide, kept all"
+            # Main tissue of this slide was not matched. Only drop pieces positively identified as
+            # belonging to a dropped multi-slide cluster (e.g. the same control seen on other slides).
+            allc = set(range(1, info[nm]["n"] + 1))
+            known_other = {c for c in allc if span[uf.find((nm, c))] >= 2}
+            rest = allc - known_other
+            info[nm]["keep"] = rest if rest else allc
+            info[nm]["reason"] = "main tissue unmatched"
             continue
         keep = set(own_kept)
         for c in range(1, info[nm]["n"] + 1):

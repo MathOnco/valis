@@ -8,7 +8,7 @@ the clean-run transform shifted by that offset (written to ``meta.json``).
 
 Foreign pieces:
   * ``he``  - a blob cut from an H&E TCGA slide (different stain / tissue)
-  * ``dab`` - a blob cut from ihc_4 (dark DAB stain), rotated 90 degrees
+  * ``dab`` - a blob cut from the TCGA H&E, recoloured to a DAB-like brown, rotated 90 degrees
   * ``ctrl`` - the same H&E block "sectioned" several times (small rotation /
     crop jitter), placed on several slides, i.e. controls that resemble each
     other but are absent from one slide (the hard real-world case).
@@ -146,7 +146,11 @@ def main():
     areas = {k: int(tissue_mask(v).sum()) for k, v in imgs.items()}
     he = pyvips.Image.thumbnail(os.path.expanduser(a.he), 3000)
     he_rgb = vips2np(he)
-    dab_rgb = np.rot90(imgs["ihc_4"]).copy()
+    # DAB-like recolouring of the (foreign) H&E tissue: a different stain *and* a different tissue
+    od = -np.log10(np.clip(he_rgb.astype(np.float32) / 255, 1e-3, 1)).mean(axis=2, keepdims=True)
+    dab_vec = np.array([0.27, 0.57, 0.78], np.float32)
+    dab_rgb = (255 * 10 ** (-od * 2.2 * dab_vec / dab_vec.mean() * 0.6)).clip(0, 255).astype(np.uint8)
+    dab_rgb = np.rot90(dab_rgb).copy()
 
     os.makedirs(a.out, exist_ok=True)
     clean_dir = os.path.join(a.out, "clean")
