@@ -7,7 +7,12 @@ import json
 import sys
 import time
 
-from valis import registration, tissue_components
+import pyvips
+
+# production has no OpenSlide; make libvips use its TIFF loader for .tif/.svs
+pyvips.operation_block_set("VipsForeignLoadOpenslide", True)
+
+from valis import registration, tissue_components  # noqa: E402
 
 
 def main():
