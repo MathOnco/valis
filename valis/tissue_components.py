@@ -38,7 +38,7 @@ from . import warp_tools
 from . import valtils
 
 DEFAULT_PARAMS = {
-    "merge_frac": 0.03,       # dilation diameter (fraction of max image dim) used to merge fragments
+    "merge_frac": 0.015,      # dilation diameter (fraction of max image dim) used to merge fragments
     "min_comp_frac": 0.02,    # components smaller than this fraction of a slide's tissue are ignored (left as is)
     "n_features": 4000,
     "ratio": 0.8,             # Lowe ratio test

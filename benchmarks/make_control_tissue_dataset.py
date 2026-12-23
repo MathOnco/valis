@@ -178,7 +178,7 @@ def main():
             reader = slide_io.get_slide_reader(files[k])(files[k])
             vimg = pyvips.Image.new_from_memory(canvas.tobytes(), canvas.shape[1], canvas.shape[0], 3, "uchar")
             xml = slide_io.update_xml_for_new_img(vimg, reader, pixel_physical_size_xyu=reader.metadata.pixel_physical_size_xyu)
-            slide_io.save_ome_tiff(vimg, os.path.join(vdir, os.path.basename(files[k])), ome_xml=xml.to_xml())
+            slide_io.save_ome_tiff(vimg, os.path.join(vdir, os.path.basename(files[k])), ome_xml=xml.to_xml(), pyramid=False)  # pyramid=True gives dark sub-levels here
             meta[k] = {"offset_xy": [int(off[0]), int(off[1])], "modified": True, "source": src,
                        "area_frac": frac, "side": side, "piece_xywh": [int(v) for v in pbox]}
             cv2.imwrite(os.path.join(a.out, f"{vname}_{k}_thumb.jpg"),
