@@ -20,6 +20,15 @@ import shutil
 import sys
 import time
 
+import pyvips
+
+# Production libvips is built without OpenSlide; libvips' OpenSlide loader
+# rejects the TIFF-only options valis passes, so block it to match production.
+try:
+    pyvips.operation_block_set("VipsForeignLoadOpenslide", True)
+except Exception:
+    pass
+
 STAGE_TIMES = {}
 
 
