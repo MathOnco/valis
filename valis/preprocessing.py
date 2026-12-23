@@ -1729,7 +1729,8 @@ def tissue_mask_for_brightfield(img, method=None):
     return entropy_mask(img)
 
 
-def od_tissue_mask(img, min_od=0.02, od_above_bg=0.012, rel_min_size=0.1):
+def od_tissue_mask(img, min_od=0.02, od_above_bg=0.012, rel_min_size=0.1,
+                   group_gap=0.1, far_rel_min_size=0.75):
     """Tissue mask from optical density relative to the slide's own background.
 
     Unlike `entropy_mask`, this keeps faint tissue around densely stained regions
@@ -1751,6 +1752,17 @@ def od_tissue_mask(img, min_od=0.02, od_above_bg=0.012, rel_min_size=0.1):
 
     rel_min_size : float
         Pieces smaller than this fraction of the largest piece are dropped.
+
+    group_gap : float
+        Pieces closer than about 2*group_gap*max(image dims) form one group. The
+        group with the most tissue is the main one. Set to 0 to keep all groups.
+
+    far_rel_min_size : float
+        Other groups are dropped unless their tissue area is at least this
+        fraction of the main group's. This removes isolated secondary tissue,
+        typically on-slide IHC controls, which otherwise widen the rigid crop and
+        attract wrong feature matches, while a second section of similar size
+        is kept.
 
     Returns
     -------
@@ -1817,6 +1829,20 @@ def od_tissue_mask(img, min_od=0.02, od_above_bg=0.012, rel_min_size=0.1):
     for rp in candidates:
         if rp.area >= rel_min_size*largest:
             keep[rp.coords[:, 0], rp.coords[:, 1]] = 255
+
+    if not group_gap or group_gap <= 0:
+        return keep
+
+    # Drop isolated secondary tissue (on-slide controls, cell pellets, debris)
+    g = max(1, round(group_gap*max(H, W)))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*g + 1, 2*g + 1))
+    groups = measure.label(cv2.dilate(keep, k) > 0)
+    tissue_lbl = groups*(keep > 0)
+    areas = np.bincount(tissue_lbl.ravel(), minlength=groups.max() + 1)
+    areas[0] = 0
+    drop = [lbl for lbl in range(1, len(areas)) if 0 < areas[lbl] < far_rel_min_size*areas.max()]
+    if drop:
+        keep[np.isin(tissue_lbl, drop)] = 0
 
     return keep
 

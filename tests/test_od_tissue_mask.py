@@ -46,3 +46,31 @@ def test_brightfield_mask_falls_back_to_entropy(monkeypatch):
     assert preprocessing.tissue_mask_for_brightfield(img, "od") is sentinel
     monkeypatch.setenv("VALIS_TISSUE_MASK", "entropy")
     assert preprocessing.tissue_mask_for_brightfield(img) is sentinel
+
+
+def _slide_with_pieces(pieces):
+    """Plain glass with stained ellipses given as (cx, cy, ax, ay)."""
+    rng = np.random.default_rng(1)
+    img = np.full((500, 1000, 3), 236, np.float32) + rng.normal(0, 1.5, (500, 1000, 3))
+    for cx, cy, ax, ay in pieces:
+        cv2.ellipse(img, (cx, cy), (ax, ay), 0, 0, 360, (170, 140, 160), -1)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def test_od_mask_drops_isolated_control_tissue():
+    # main section on the right, small control far to the left (like on-slide IHC controls)
+    img = _slide_with_pieces([(700, 250, 160, 130), (120, 120, 45, 35)])
+    mask = preprocessing.od_tissue_mask(img) > 0
+    assert mask[250, 700] and not mask[120, 120]
+    # grouping off keeps it, as before
+    assert (preprocessing.od_tissue_mask(img, group_gap=0) > 0)[120, 120]
+
+
+def test_od_mask_keeps_nearby_fragments_and_similar_sized_sections():
+    # fragment close to the main tissue is part of it
+    img = _slide_with_pieces([(600, 250, 150, 120), (800, 250, 25, 20)])
+    assert (preprocessing.od_tissue_mask(img) > 0)[250, 800]
+    # two serial sections of similar size far apart are both kept
+    img = _slide_with_pieces([(220, 250, 130, 110), (780, 250, 125, 105)])
+    mask = preprocessing.od_tissue_mask(img) > 0
+    assert mask[250, 220] and mask[250, 780]
