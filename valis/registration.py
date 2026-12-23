@@ -1777,6 +1777,7 @@ class Valis(object):
                  do_rigid=True,
                  crop=None,
                  create_masks=True,
+                 drop_unmatched_tissue=False,
                  denoise_rigid=False,
                  crop_for_rigid_reg=True,
                  check_for_reflections=False,
@@ -1927,6 +1928,13 @@ class Valis(object):
             Whether or not to create and apply masks for registration.
             Can help focus alignment on the tissue, but can sometimes
             mask too much if there is a lot of variation in the image.
+
+        drop_unmatched_tissue : bool or dict, optional
+            If True, split each slide's tissue into pieces and drop pieces that have
+            no counterpart in the other slides (e.g. on-slide control tissue on IHC
+            slides) from the masks used for the rigid crop, feature filtering, the
+            overlap crop and the non-rigid mask. A dict is passed as parameters to
+            `tissue_components.find_shared_tissue_masks`. See `valis.tissue_components`.
 
         denoise_rigid : bool, optional
             Whether or not to denoise processed images before rigid registion.
@@ -2159,6 +2167,7 @@ class Valis(object):
         # Info realted to saving images to view results #
         self.mask_dict = None
         self.create_masks = create_masks
+        self.drop_unmatched_tissue = drop_unmatched_tissue
 
         self.thumbnail_size = thumbnail_size
         self.original_overlap_img = None
@@ -2826,13 +2835,19 @@ class Valis(object):
 
         pathlib.Path(self.processed_dir).mkdir(exist_ok=True, parents=True)
 
+        keep_masks = {}  # slide name -> (mask, keep region), see tissue_components
+        if getattr(self, "drop_unmatched_tissue", False):
+            from . import tissue_components
+            tc_params = self.drop_unmatched_tissue if isinstance(self.drop_unmatched_tissue, dict) else None
+            keep_masks = tissue_components.find_shared_tissue_masks(self, processor_dict, params=tc_params)
+
         for i, slide_obj in enumerate(tqdm.tqdm(self.slide_dict.values(), desc=PROCESS_IMG_MSG, unit="image")):
 
             processing_cls, processing_kwargs = processor_dict[slide_obj.name]
 
             if self.crop_for_rigid_reg:
                 slide_obj.rigid_cropped = True
-                img_to_process, mask, uncropped_unscaled_processed_shape_rc, uncropped_shape_rc, crop_bbox = self.get_roi_for_processing(slide_obj, processing_cls)
+                img_to_process, mask, uncropped_unscaled_processed_shape_rc, uncropped_shape_rc, crop_bbox = self.get_roi_for_processing(slide_obj, processing_cls, mask=keep_masks.get(slide_obj.name, (None,))[0])
             else:
                 slide_obj.rigid_cropped = False
                 # Create later: mask, original_processed_shape_rc, uncropped_shape_rc, crop_bbox
@@ -2876,6 +2891,9 @@ class Valis(object):
                     assert np.isclose(mask_s[0], mask_s[1], atol=10**-2), print("mask does not appear to based on scaled copy of Slide's image")
                     if np.any(mask.shape[0:2] != processed_shape_rc):
                         mask = warp_tools.resize_img(mask, processed_shape_rc)
+                    if slide_obj.name in keep_masks:
+                        from . import tissue_components
+                        mask = tissue_components.apply_keep_region(mask, keep_masks[slide_obj.name])
 
                 else:
                     mask = np.full(processor.original_shape_rc, 255, dtype=np.uint8)
