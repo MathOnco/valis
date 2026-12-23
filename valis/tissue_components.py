@@ -47,6 +47,7 @@ DEFAULT_PARAMS = {
     "min_edge": 5,            # minimum inlier matches linking two components
     "max_models": 3,
     "land_frac": 0.5,         # min fraction of a warped component that must land on tissue
+    "detector": "vgg",        # "vgg" (BRISK+VGG, as VALIS' sorting matcher) or "sift"
 }
 
 
@@ -87,6 +88,16 @@ def _sift(img, mask, n_features):
     if desc is None or len(kp) == 0:
         return np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32)
     return np.array([k.pt for k in kp], np.float32), desc
+
+
+def _vgg(img, mask, n_features):
+    from . import feature_detectors
+    eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(img)
+    fd = feature_detectors.VggFD()
+    xy, desc = fd.detect_and_compute(eq, mask)
+    if desc is None or len(xy) == 0:
+        return np.zeros((0, 2), np.float32), np.zeros((0, 64), np.float32)
+    return np.asarray(xy, np.float32), np.asarray(desc, np.float32)
 
 
 def _match(d1, d2, ratio):
@@ -165,7 +176,8 @@ def find_shared_components(slides, params=None):
     for nm in names:
         lab = info[nm]["labels"]
         fmask = (lab > 0).astype(np.uint8) * 255
-        xy, desc = _sift(slides[nm][0], fmask, prm["n_features"])
+        detect = _vgg if prm["detector"] == "vgg" else _sift
+        xy, desc = detect(slides[nm][0], fmask, prm["n_features"])
         r = np.clip(np.round(xy[:, 1]).astype(int), 0, lab.shape[0] - 1)
         c = np.clip(np.round(xy[:, 0]).astype(int), 0, lab.shape[1] - 1)
         feats[nm] = (xy, desc, lab[r, c])
@@ -203,6 +215,9 @@ def find_shared_components(slides, params=None):
     if max_span < 2:
         return {}
     kept_nodes = set().union(*[mem for r, mem in clusters.items() if span[r] == max_span])
+    for nm in names:
+        info[nm]["comp_span"] = {c: span[uf.find((nm, c))] for c in range(1, info[nm]["n"] + 1)}
+        info[nm]["pair_links"] = {f"{a}-{b}": [sorted(l) for _, l in pm] for (a, b), pm in pair_models.items() if nm == a}
 
     # Second chance for components outside the kept clusters: do they land on tissue in all other slides?
     def main_transform(a, b):
@@ -313,7 +328,8 @@ def find_shared_tissue_masks(valis_obj, processor_dict, params=None):
     out, summary = {}, {}
     for nm, d in info.items():
         dropped = sorted(set(range(1, d["n"] + 1)) - d["keep"])
-        summary[nm] = {"n_components": d["n"], "kept": sorted(d["keep"]), "dropped": dropped}
+        summary[nm] = {"n_components": d["n"], "kept": sorted(d["keep"]), "dropped": dropped,
+                       "span": d.get("comp_span"), "links": d.get("pair_links")}
         if not dropped:
             continue
         region = _keep_region(d)
