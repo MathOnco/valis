@@ -59,17 +59,17 @@ def _slide_with_pieces(pieces):
 
 def test_od_mask_drops_isolated_control_tissue():
     # main section on the right, small control far to the left (like on-slide IHC controls)
-    img = _slide_with_pieces([(700, 250, 160, 130), (120, 120, 45, 35)])
+    img = _slide_with_pieces([(700, 250, 160, 130), (130, 130, 70, 55)])
     mask = preprocessing.od_tissue_mask(img) > 0
-    assert mask[250, 700] and not mask[120, 120]
+    assert mask[250, 700] and not mask[130, 130]
     # grouping off keeps it, as before
-    assert (preprocessing.od_tissue_mask(img, group_gap=0) > 0)[120, 120]
+    assert (preprocessing.od_tissue_mask(img, group_gap=0) > 0)[130, 130]
 
 
 def test_od_mask_keeps_nearby_fragments_and_similar_sized_sections():
     # fragment close to the main tissue is part of it
-    img = _slide_with_pieces([(600, 250, 150, 120), (800, 250, 25, 20)])
-    assert (preprocessing.od_tissue_mask(img) > 0)[250, 800]
+    img = _slide_with_pieces([(600, 250, 150, 120), (820, 250, 55, 45)])
+    assert (preprocessing.od_tissue_mask(img) > 0)[250, 820]
     # two serial sections of similar size far apart are both kept
     img = _slide_with_pieces([(220, 250, 130, 110), (780, 250, 125, 105)])
     mask = preprocessing.od_tissue_mask(img) > 0
