@@ -15,6 +15,7 @@ from skimage import color as skcolor
 import pyvips
 from copy import deepcopy
 import multiprocessing
+import threading
 from pqdm.threads import pqdm
 import inspect
 from . import viz
@@ -29,6 +30,12 @@ NR_PROCESSING_CLASS_KEY = "processer_cls"
 NR_STATS_KEY = "target_stats"
 NR_TILE_WH_KEY = "tile_wh"
 NR_PARAMS_KEY = "params"
+
+# Locks used when an optical flow object can not be cloned and must be shared between threads
+_SHARED_FLOW_LOCKS = {}
+
+# Default optical flow object used by OpticalFlowWarper
+DEFAULT_DEEPFLOW_OBJ = cv2.optflow.createOptFlow_DeepFlow()
 
 NR_MOVING = "moving"
 NR_TILE_MOVING_P_KEY = f"{NR_MOVING}_{NR_PROCESSING_CLASS_KEY}"
@@ -930,16 +937,46 @@ class SimpleElastixWarper(NonRigidRegistrarXY):
         return dxdy
 
 
+def clone_optical_flow_obj(optical_flow_obj):
+    """Create an independent copy of an OpenCV dense optical flow object.
+
+    OpenCV algorithm objects cannot be deep-copied/pickled, and sharing one
+    object between threads is not safe. Known types are re-created with the
+    same parameters. Returns None if the object cannot be cloned.
+    """
+    cls_name = optical_flow_obj.__class__.__name__
+    try:
+        if cls_name == "DISOpticalFlow":
+            new_obj = cv2.DISOpticalFlow_create()
+            for attr in ["FinestScale", "PatchSize", "PatchStride",
+                         "GradientDescentIterations", "VariationalRefinementIterations",
+                         "VariationalRefinementAlpha", "VariationalRefinementDelta",
+                         "VariationalRefinementGamma", "UseMeanNormalization",
+                         "UseSpatialPropagation"]:
+                getattr(new_obj, "set" + attr)(getattr(optical_flow_obj, "get" + attr)())
+            return new_obj
+
+        if optical_flow_obj is DEFAULT_DEEPFLOW_OBJ:
+            # Python can't tell which algorithm a generic cv2.DenseOpticalFlow
+            # is, but the default one is known to be DeepFlow, which has no
+            # parameters, so re-creating it gives an identical object.
+            return cv2.optflow.createOptFlow_DeepFlow()
+    except Exception:
+        pass
+
+    return None
+
+
 class OpticalFlowWarper(NonRigidRegistrar):
     """Use dense optical flow to register images.
 
     Dense optical flow fields may not be diffeomorphic, and so
     this class provides options to smooth displacement fields.
     """
-    def __init__(self, params=None, optical_flow_obj=cv2.optflow.createOptFlow_DeepFlow(),
+    def __init__(self, params=None, optical_flow_obj=DEFAULT_DEEPFLOW_OBJ,
                  n_grid_pts=50, sigma_ratio=0.005,
                  paint_size=5000, fold_penalty=1e-6,
-                 smoothing_method=None):
+                 smoothing_method=None, flow_scale=1.0):
         """
         Parameters
         ----------
@@ -984,9 +1021,16 @@ class OpticalFlowWarper(NonRigidRegistrar):
 
             If "None" then no smoothing will be applied.
 
+        flow_scale : float, optional
+            Optional speed/accuracy trade-off. If < 1, optical flow is
+            calculated on images downsampled by this factor, and the
+            resulting flow is upsampled (and its magnitude rescaled) to the
+            full size. The default of 1.0 uses the full-size images.
+
         """
 
         super().__init__(params)
+        self.flow_scale = flow_scale
 
         self.smoothing_method = smoothing_method
         self.sigma_ratio = sigma_ratio
@@ -997,6 +1041,53 @@ class OpticalFlowWarper(NonRigidRegistrar):
         self.method = optical_flow_obj.__class__.__name__
         self.optical_flow_obj = optical_flow_obj
 
+    def __deepcopy__(self, memo):
+        """Deep copy, re-creating the OpenCV optical flow object
+
+        Needed so that pairs/tiles can be registered in parallel threads,
+        each with its own registrar. If the optical flow object can't be
+        cloned it is shared, but its calc() is then serialized with a lock.
+        """
+        cls = self.__class__
+        new_obj = cls.__new__(cls)
+        memo[id(self)] = new_obj
+        for k, v in self.__dict__.items():
+            if k in ("optical_flow_obj", "_flow_lock"):
+                continue
+            setattr(new_obj, k, deepcopy(v, memo))
+
+        cloned_flow = clone_optical_flow_obj(self.optical_flow_obj)
+        if cloned_flow is None:
+            cloned_flow = self.optical_flow_obj
+            new_obj._flow_lock = self._get_flow_lock()
+        new_obj.optical_flow_obj = cloned_flow
+
+        return new_obj
+
+    def _get_flow_lock(self):
+        lock = self.__dict__.get("_flow_lock")
+        if lock is None:
+            lock = _SHARED_FLOW_LOCKS.setdefault(id(self.optical_flow_obj), threading.Lock())
+            self._flow_lock = lock
+        return lock
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_flow_lock", None)
+        return state
+
+    def _calc_flow(self, fixed_img, moving_img):
+        # Some OpenCV flow algorithms (e.g. DIS) require contiguous arrays
+        fixed_img = np.ascontiguousarray(fixed_img)
+        moving_img = np.ascontiguousarray(moving_img)
+        lock = self.__dict__.get("_flow_lock")
+        if lock is None:
+            return self.optical_flow_obj.calc(fixed_img, moving_img,
+                                              np.zeros(moving_img.shape[0:2]))
+        with lock:
+            return self.optical_flow_obj.calc(fixed_img, moving_img,
+                                              np.zeros(moving_img.shape[0:2]))
+
     def calc(self, moving_img, fixed_img, *args, **kwargs):
         if self.method in ['createOptFlow_DenseRLOF', 'createOptFlow_SimpleFlow']:
             if moving_img.ndim == 2:
@@ -1005,8 +1096,20 @@ class OpticalFlowWarper(NonRigidRegistrar):
             if fixed_img.ndim == 2:
                 fixed_img = color.gray2rgb(fixed_img)
 
-        backward_flow = self.optical_flow_obj.calc(fixed_img, moving_img,
-                                                   np.zeros(moving_img.shape[0:2]))
+        flow_scale = getattr(self, "flow_scale", 1.0)
+        if flow_scale is None or flow_scale == 1.0:
+            backward_flow = self._calc_flow(fixed_img, moving_img)
+        else:
+            full_hw = moving_img.shape[0:2]
+            small_wh = (max(1, int(round(full_hw[1]*flow_scale))),
+                        max(1, int(round(full_hw[0]*flow_scale))))
+            small_fixed = cv2.resize(fixed_img, small_wh, interpolation=cv2.INTER_AREA)
+            small_moving = cv2.resize(moving_img, small_wh, interpolation=cv2.INTER_AREA)
+            small_flow = self._calc_flow(small_fixed, small_moving)
+            backward_flow = cv2.resize(small_flow, (full_hw[1], full_hw[0]),
+                                       interpolation=cv2.INTER_LINEAR)
+            backward_flow[..., 0] *= full_hw[1]/small_wh[0]
+            backward_flow[..., 1] *= full_hw[0]/small_wh[1]
 
         backward_flow = np.array([backward_flow[..., 0], backward_flow[..., 1]])
         if self.smoothing_method == "gauss":
@@ -1027,6 +1130,65 @@ class OpticalFlowWarper(NonRigidRegistrar):
                                                 mask=self.mask)
 
         return np.array(backward_flow)
+
+
+class DISOpticalFlowWarper(OpticalFlowWarper):
+    """Optional, faster alternative to the default DeepFlow-based OpticalFlowWarper
+
+    Uses OpenCV's DIS (Dense Inverse Search) optical flow, which is much
+    faster than DeepFlow but may be less accurate.
+    """
+
+    PRESETS = {"ultrafast": 0, "fast": 1, "medium": 2}
+
+    def __init__(self, params=None, preset="medium", flow_scale=1.0,
+                 finest_scale=None, variational_refinement_iterations=None,
+                 **kwargs):
+        """
+        Parameters
+        ----------
+        preset : str, int
+            DIS preset: "ultrafast", "fast", or "medium" (or the
+            corresponding cv2.DISOPTICAL_FLOW_PRESET_* int).
+
+        flow_scale : float
+            See OpticalFlowWarper.
+
+        finest_scale : int, optional
+            Finest pyramid level used by DIS. 0 = full resolution. Presets
+            use 1 or 2, which can be too coarse for registration.
+
+        variational_refinement_iterations : int, optional
+            Number of variational refinement iterations.
+
+        """
+        if isinstance(preset, str):
+            preset = self.PRESETS[preset.lower()]
+
+        dis = cv2.DISOpticalFlow_create(preset)
+        if finest_scale is not None:
+            dis.setFinestScale(int(finest_scale))
+        if variational_refinement_iterations is not None:
+            dis.setVariationalRefinementIterations(int(variational_refinement_iterations))
+
+        super().__init__(params=params, optical_flow_obj=dis, flow_scale=flow_scale, **kwargs)
+        self.preset = preset
+
+    def calc(self, moving_img, fixed_img, *args, **kwargs):
+        # DIS requires 8-bit single channel images
+        moving_img = _to_uint8_gray(moving_img)
+        fixed_img = _to_uint8_gray(fixed_img)
+
+        return super().calc(moving_img, fixed_img, *args, **kwargs)
+
+
+def _to_uint8_gray(img):
+    if img.ndim > 2:
+        img = skcolor.rgb2gray(img)
+    if img.dtype != np.uint8:
+        img = exposure.rescale_intensity(img, out_range=(0, 255)).astype(np.uint8)
+
+    return img
 
 
 class RAFTWarper(NonRigidRegistrar):
@@ -1370,6 +1532,8 @@ class NonRigidTileRegistrar(object):
         """Process tiles
         """
 
+        # Copy so that concurrent tiles don't overwrite each other's "image"
+        processer_init_kwargs = dict(processer_init_kwargs)
         processer_init_kwargs["image"] = img
         processer_init_kwargs['reader'] = deepcopy(processer_init_kwargs["reader"])
         processer_init_kwargs['level'] = 0
@@ -1383,9 +1547,10 @@ class NonRigidTileRegistrar(object):
         return processed_img
 
     def reg_tile(self, tile_idx, lock):
+        # Only hold the lock while accessing the (shared) pyvips images.
+        # Processing and the flow/inverse calculations run without it, so
+        # that tiles are registered in parallel.
         with lock:
-
-            # Use lock when accessing images
             tile_bbox_xywh = self.expanded_bboxes[tile_idx]
             moving_tile = self.moving_img.extract_area(*tile_bbox_xywh)
             fixed_tile = self.fixed_img.extract_area(*tile_bbox_xywh)
@@ -1399,71 +1564,77 @@ class NonRigidTileRegistrar(object):
             else:
                 np_mask = None
 
-            if moving_tile.interpretation == "srgb":
-                # Limit registration to be inside image
-                # Warped areas outside image have the same pixel values, usually 0
-                edge_mask = 255*((np_moving.min(axis=2) != np_moving.max(axis=2)) & (np_fixed.min(axis=2) != np_fixed.max(axis=2))).astype(np.uint8)
+            is_srgb = moving_tile.interpretation == "srgb"
+            tile_wh = (moving_tile.width, moving_tile.height)
 
-                if np_mask is not None:
-                    np_mask = 255*((edge_mask > 0) & (np_mask > 0)).astype(np.uint8)
-                else:
-                    np_mask = edge_mask
+        if is_srgb:
+            # Limit registration to be inside image
+            # Warped areas outside image have the same pixel values, usually 0
+            edge_mask = 255*((np_moving.min(axis=2) != np_moving.max(axis=2)) & (np_fixed.min(axis=2) != np_fixed.max(axis=2))).astype(np.uint8)
 
-            # Check if either of the tiles are empty
-            is_empty = fixed_tile.max() == fixed_tile.min() or moving_tile.max() == moving_tile.min()
             if np_mask is not None:
-                is_empty = is_empty or np_mask.max() == 0
-
-            if is_empty:
-                # Nothing to register
-                empty_dxdy = pyvips.Image.black(moving_tile.width, moving_tile.height, bands=2).cast("float")
-                self.bk_dxdy_tiles[tile_idx] = empty_dxdy
-                self.fwd_dxdy_tiles[tile_idx] = empty_dxdy
-
-                return None
-
-            # Process tiles
-            if self.moving_processer_cls is not None:
-                moving_processed = self.process_tile(img=np_moving,
-                                                    img_processer_cls=self.moving_processer_cls,
-                                                    processer_init_kwargs=self.moving_processer_init_kwargs,
-                                                    processer_kwargs=self.moving_processer_kwargs)
-
+                np_mask = 255*((edge_mask > 0) & (np_mask > 0)).astype(np.uint8)
             else:
-                if np_moving.ndim > 2:
-                    moving_g = np.abs(1 - skcolor.rgb2gray(np_moving))
-                    moving_processed = util.img_as_ubyte(moving_g)
-                else:
-                    moving_processed = np_moving
+                np_mask = edge_mask
 
-            if self.fixed_processer_cls is not None:
-                fixed_processed = self.process_tile(img=np_fixed,
-                                            img_processer_cls=self.fixed_processer_cls,
-                                            processer_init_kwargs=self.fixed_processer_init_kwargs,
-                                            processer_kwargs=self.fixed_processer_kwargs)
+        # Check if either of the tiles are empty
+        # Same as fixed_tile.max() == fixed_tile.min() etc..., but on the numpy copies
+        is_empty = np_fixed.max() == np_fixed.min() or np_moving.max() == np_moving.min()
+        if np_mask is not None:
+            is_empty = is_empty or np_mask.max() == 0
+
+        if is_empty:
+            # Nothing to register
+            empty_dxdy = pyvips.Image.black(*tile_wh, bands=2).cast("float")
+            self.bk_dxdy_tiles[tile_idx] = empty_dxdy
+            self.fwd_dxdy_tiles[tile_idx] = empty_dxdy
+
+            return None
+
+        # Process tiles
+        if self.moving_processer_cls is not None:
+            moving_processed = self.process_tile(img=np_moving,
+                                                img_processer_cls=self.moving_processer_cls,
+                                                processer_init_kwargs=self.moving_processer_init_kwargs,
+                                                processer_kwargs=self.moving_processer_kwargs)
+
+        else:
+            if np_moving.ndim > 2:
+                moving_g = np.abs(1 - skcolor.rgb2gray(np_moving))
+                moving_processed = util.img_as_ubyte(moving_g)
             else:
-                if np_fixed.ndim > 2:
-                    fixed_g = np.abs(1 - skcolor.rgb2gray(np_fixed))
-                    fixed_processed = util.img_as_ubyte(fixed_g)
-                else:
-                    fixed_processed = np_fixed
+                moving_processed = np_moving
 
-            moving_normed, fixed_normed = self.norm_tiles(moving_processed, fixed_processed, np_mask)
-
-            if inspect.isclass(self.non_rigid_registrar_cls):
-                # Need to instantiate object
-                tile_non_rigid_reg_obj = self.non_rigid_registrar_cls()
+        if self.fixed_processer_cls is not None:
+            fixed_processed = self.process_tile(img=np_fixed,
+                                        img_processer_cls=self.fixed_processer_cls,
+                                        processer_init_kwargs=self.fixed_processer_init_kwargs,
+                                        processer_kwargs=self.fixed_processer_kwargs)
+        else:
+            if np_fixed.ndim > 2:
+                fixed_g = np.abs(1 - skcolor.rgb2gray(np_fixed))
+                fixed_processed = util.img_as_ubyte(fixed_g)
             else:
-                # self.non_rigid_registrar_cls is already instantiated
-                tile_non_rigid_reg_obj = self.non_rigid_registrar_cls
-            _, _, bk_dxdy = tile_non_rigid_reg_obj.register(moving_normed, fixed_normed)
-            fwd_dxdy = warp_tools.get_inverse_field(bk_dxdy)
+                fixed_processed = np_fixed
 
-            vips_tile_bk_dxdy = warp_tools.numpy2vips(np.dstack(bk_dxdy).astype(np.float32))
-            vips_tile_fwd_dxdy = warp_tools.numpy2vips(np.dstack(fwd_dxdy).astype(np.float32))
+        moving_normed, fixed_normed = self.norm_tiles(moving_processed, fixed_processed, np_mask)
 
-            self.bk_dxdy_tiles[tile_idx] = vips_tile_bk_dxdy
-            self.fwd_dxdy_tiles[tile_idx] = vips_tile_fwd_dxdy
+        if inspect.isclass(self.non_rigid_registrar_cls):
+            # Need to instantiate object
+            tile_non_rigid_reg_obj = self.non_rigid_registrar_cls()
+        else:
+            # self.non_rigid_registrar_cls is already instantiated.
+            # Tiles run in parallel and register() stores state on the
+            # object, so each tile gets its own copy.
+            tile_non_rigid_reg_obj = deepcopy(self.non_rigid_registrar_cls)
+        _, _, bk_dxdy = tile_non_rigid_reg_obj.register(moving_normed, fixed_normed)
+        fwd_dxdy = warp_tools.get_inverse_field(bk_dxdy)
+
+        vips_tile_bk_dxdy = warp_tools.numpy2vips(np.dstack(bk_dxdy).astype(np.float32))
+        vips_tile_fwd_dxdy = warp_tools.numpy2vips(np.dstack(fwd_dxdy).astype(np.float32))
+
+        self.bk_dxdy_tiles[tile_idx] = vips_tile_bk_dxdy
+        self.fwd_dxdy_tiles[tile_idx] = vips_tile_fwd_dxdy
 
     def calc(self, *args, **kwargs):
         """Cacluate displacement fields
