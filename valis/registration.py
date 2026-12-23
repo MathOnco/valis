@@ -672,7 +672,7 @@ class Slide(object):
             # RGB. Get brightest pixel
             mean_rgb, color_mask, filtered_label_counts, color_clusterer = preprocessing.find_dominant_colors(self.image, cspace=cspace, return_xy_clusterer=True)
             mean_jab = preprocessing.rgb2jab(mean_rgb, cspace=cspace)
-            mean_jch = colour.models.Jab_to_JCh(mean_jab)
+            mean_jch = preprocessing.Jab_to_JCh(mean_jab)
 
             # Find highest luminosity (L) and lowest colorfulness
             bg_idx = np.lexsort([mean_jch[:, 1], -mean_jch[:, 0]])[0] # Last column sorted 1st. Returns ascending order

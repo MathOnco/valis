@@ -13,9 +13,34 @@ import contextlib
 from collections import defaultdict
 import platform
 import subprocess
+import threading
+import colour
 
 
 color_init()
+
+# `colour` keeps its domain-range scale in a global that `colour.convert` changes
+# while it runs, so concurrent calls from several threads can return wrong values.
+# Calls into `colour` that can run in parallel (see registration.parallel_map) use these locked wrappers.
+COLOUR_LOCK = threading.RLock()
+
+
+def colour_convert(*args, **kwargs):
+    """Thread-safe `colour.convert`"""
+    with COLOUR_LOCK:
+        return colour.convert(*args, **kwargs)
+
+
+def Jab_to_JCh(jab):
+    """Thread-safe `colour.models.Jab_to_JCh`"""
+    with COLOUR_LOCK:
+        return colour.models.Jab_to_JCh(jab)
+
+
+def RGB_to_IHLS(rgb):
+    """Thread-safe `colour.models.RGB_to_IHLS`"""
+    with COLOUR_LOCK:
+        return colour.models.RGB_to_IHLS(rgb)
 
 
 def print_warning(msg, warning_type=UserWarning, rgb=Fore.YELLOW, traceback_msg=None):
