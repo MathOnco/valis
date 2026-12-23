@@ -403,10 +403,10 @@ def find_shared_tissue_masks(valis_obj, processor_dict, params=None):
         out[nm] = (region, region)
     valis_obj.tissue_components_summary = summary
     if out:
+        print(f"Dropping unmatched tissue (e.g. control tissue) in: {sorted(out)}")
         for nm in proc_masks:
             if nm not in out:
                 out[nm] = (proc_masks[nm], None)
-        print(f"Dropping unmatched tissue (e.g. control tissue) in: {sorted(out)}")
         _save_debug(valis_obj, info)
     return out
 
