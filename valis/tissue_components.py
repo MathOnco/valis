@@ -65,6 +65,12 @@ def _fine_tissue_mask(processed, region_mask):
         t = min(t, threshold_multiotsu(vals, classes=3)[0])
     except Exception:
         pass
+    # ... and never above "clearly brighter than background" (robust background level + margin)
+    bgv = vals[vals <= t]
+    if bgv.size:
+        med = np.median(bgv)
+        mad = np.median(np.abs(bgv - med)) + 1
+        t = min(t, med + max(15, 6 * mad))
     m = (blur > t).astype(np.uint8)
     if region_mask is not None:
         m[region_mask == 0] = 0
