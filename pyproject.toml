@@ -28,6 +28,7 @@ dependencies = [
     "pillow>=10.3.0",
     "scikit-learn<2.0.0,>=1.2.0",
     "scipy<2.0.0,>=1.10.0",
+    "threadpoolctl<4.0.0,>=3.7.0",
     "shapely<3.0.0,>=2.0.0",
     "tqdm<5.0.0,>=4.64.1",
     "weightedstats<1.0.0,>=0.4.1",
