@@ -3032,12 +3032,14 @@ class SlideScoreSlideReader(SlideReader):
     # ------------------------------------------------------------------
     # Runtime state (session, pool, cache) -- not pickled
     # ------------------------------------------------------------------
-    _RUNTIME_ATTRS = ("_session", "_executor", "_runtime_lock", "_tile_cache")
+    _RUNTIME_ATTRS = ("_session", "_executor", "_runtime_lock", "_auth_lock", "_tile_cache")
 
     def _init_runtime(self):
         self._session = None
         self._executor = None
         self._runtime_lock = _ss_threading.RLock()
+        # Held only while refreshing tile-server auth, never while waiting on tiles
+        self._auth_lock = _ss_threading.Lock()
         self._tile_cache = _TileLRUCache(self.tile_cache_mb * 1024 ** 2)
         self.n_tile_requests = 0
         self.n_failed_tiles = 0
@@ -3107,29 +3109,57 @@ class SlideScoreSlideReader(SlideReader):
     # ------------------------------------------------------------------
     # SlideScore API
     # ------------------------------------------------------------------
+    @staticmethod
+    def _dz_level_wh(img_width, img_height, valis_level):
+        """Size of VALIS level `valis_level` (DeepZoom level max_level - valis_level).
+
+        DeepZoom's coarsest level is 1x1, never 0 px; a 0-px level made scale
+        factors 0 and warped points NaN downstream.
+        """
+        scale = 2 ** valis_level
+        return max(1, img_width // scale), max(1, img_height // scale)
+
+    def _api_get(self, request, data):
+        """GET a SlideScore API endpoint, like ``APIClient.perform_request``, but
+        with ``request_timeout``. The SDK sets no timeout, so a stalled response
+        would block the calling thread (and anyone waiting on it) forever.
+        Clients without ``end_point``/``api_token`` go through the SDK as before.
+        """
+        client = self.slidescore_client
+        end_point = getattr(client, "end_point", None)
+        api_token = getattr(client, "api_token", None)
+        if end_point is None or api_token is None:
+            return client.perform_request(request, data, method="GET")
+        response = self._get_session().get(
+            f"{end_point}{request}", data=data, timeout=self.request_timeout,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {api_token}"},
+            verify=not getattr(client, "disable_cert_checking", False))
+        if response.status_code != 200:
+            response.raise_for_status()
+        return response
+
     def _get_image_metadata(self):
         """Fetch image metadata (same as fetch_tiles.py)"""
         if self._img_metadata is None:
-            response = self.slidescore_client.perform_request(
-                "GetImageMetadata",
-                {"imageid": self.image_id},
-                method="GET"
-            )
+            response = self._api_get("GetImageMetadata", {"imageid": self.image_id})
             self._img_metadata = response.json()["metadata"]
         return self._img_metadata
 
-    def _get_image_auth(self, refresh=False):
-        """Get tile server auth (same as fetch_tiles.py)"""
-        if self._img_auth is None or refresh:
-            with self._runtime_lock:
-                if self._img_auth is None or refresh:
-                    response = self.slidescore_client.perform_request(
-                        "GetTileServer",
-                        {"imageid": self.image_id},
-                        method="GET"
-                    )
-                    self._img_auth = response.json()
-        return self._img_auth
+    def _get_image_auth(self, stale=None):
+        """Get tile server auth (same as fetch_tiles.py).
+
+        Pass the auth that was rejected as `stale` to refresh it. Threads that
+        were rejected with the same auth refresh it only once.
+        """
+        auth = self._img_auth
+        if auth is not None and (stale is None or auth is not stale):
+            return auth
+        with self._auth_lock:
+            auth = self._img_auth
+            if auth is None or (stale is not None and auth is stale):
+                response = self._api_get("GetTileServer", {"imageid": self.image_id})
+                self._img_auth = auth = response.json()
+        return auth
 
     def _fetch_tile(self, level, col, row):
         """Fetch the JPEG bytes of a single DeepZoom tile.
@@ -3155,7 +3185,7 @@ class SlideScoreSlideReader(SlideReader):
                     return response.content
                 if status in _SS_AUTH_STATUS and not refreshed:
                     refreshed = True
-                    self._get_image_auth(refresh=True)
+                    self._get_image_auth(stale=img_auth)
                     continue
                 retryable = status in _SS_RETRY_STATUS
                 response.raise_for_status()
@@ -3354,12 +3384,7 @@ class SlideScoreSlideReader(SlideReader):
         # VALIS level 0 = highest res = SlideScore level max_level
         slide_dimensions = []
         for valis_level in range(num_levels):
-            # Map VALIS level to SlideScore level
-            slidescore_level = max_level - valis_level
-            scale = 2 ** valis_level
-            level_width = img_width // scale
-            level_height = img_height // scale
-            slide_dimensions.append([level_width, level_height])
+            slide_dimensions.append(list(self._dz_level_wh(img_width, img_height, valis_level)))
         
         slide_meta.slide_dimensions = np.array(slide_dimensions)
         slide_meta.pixel_physical_size_xyu = [1, 1, PIXEL_UNIT]  # Default, can be updated if available
@@ -3427,9 +3452,7 @@ class SlideScoreSlideReader(SlideReader):
         slidescore_level = max(0, min(slidescore_level, max_level))
 
         # Calculate dimensions at this VALIS level
-        scale = 2 ** valis_level
-        level_width = img_width // scale
-        level_height = img_height // scale
+        level_width, level_height = self._dz_level_wh(img_width, img_height, valis_level)
 
         # Determine region to fetch (coordinates at VALIS level)
         if xywh is None:
@@ -3443,9 +3466,7 @@ class SlideScoreSlideReader(SlideReader):
 
         # Coordinates x/y/w/h are already in the requested VALIS level space,
         # which is exactly SlideScore's tile-indexing space at `slidescore_level`.
-        level_scale = 2 ** (max_level - slidescore_level)
-        level_width_at_slidescore = img_width // level_scale
-        level_height_at_slidescore = img_height // level_scale
+        level_width_at_slidescore, level_height_at_slidescore = level_width, level_height
 
         # Intersect with valid level bounds; outside region stays black.
         clip_x0 = max(0, min(x, level_width_at_slidescore))

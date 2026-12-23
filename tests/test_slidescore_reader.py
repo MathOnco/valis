@@ -176,3 +176,61 @@ def test_legacy_fetch_and_stitch(mock_root):
         assert np.array_equal(cv2.cvtColor(st, cv2.COLOR_BGR2RGB), reference_level(mock_root, r.image_id, 0))
     finally:
         srv.shutdown()
+
+
+def test_levels_never_zero_px_and_keep_deepzoom_count(mock_root):
+    srv, base = _server(mock_root)
+    try:
+        r = _reader(mock_root, base)
+        dims = np.asarray(r.metadata.slide_dimensions)
+        max_level = int(np.ceil(np.log2(max(W, H))))
+        assert len(dims) == max_level + 1
+        assert dims.min() >= 1
+        assert tuple(dims[-1]) == (1, 1)
+        for k, (w, h) in enumerate(dims):
+            assert (w, h) == (max(1, W // 2 ** k), max(1, H // 2 ** k))
+        assert r.slide2image(level=max_level).shape == (1, 1, 3)
+        assert r.slide2image(level=max_level - 1).shape == (1, 1, 3)
+    finally:
+        srv.shutdown()
+
+
+def test_rejected_auth_is_refreshed_once(mock_root):
+    srv, base = _server(mock_root)
+    try:
+        r = _reader(mock_root, base, tile_cache_mb=0)
+        r._get_image_metadata()
+        r._img_auth = {"urlPart": "expired", "cookiePart": "expired"}
+        client = r.slidescore_client
+        n0 = client.n_api_calls
+        img = r.slide2image(level=0)
+        np.testing.assert_array_equal(img, reference_level(mock_root, r.image_id, 0))
+        assert client.n_api_calls - n0 == 1
+    finally:
+        srv.shutdown()
+
+
+def test_api_requests_time_out():
+    import socket
+    import time
+
+    import requests
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)  # accepts the connection but never answers
+    try:
+        class Client:
+            end_point = f"http://127.0.0.1:{sock.getsockname()[1]}/Api/"
+            api_token = "token"
+
+        r = slide_io.SlideScoreSlideReader.__new__(slide_io.SlideScoreSlideReader)
+        r.slidescore_client = Client()
+        r.max_workers, r.request_timeout, r.tile_cache_mb = 2, 0.5, 0
+        r._init_runtime()
+        t = time.perf_counter()
+        with pytest.raises(requests.Timeout):
+            r._api_get("GetTileServer", {"imageid": 1})
+        assert time.perf_counter() - t < 5
+    finally:
+        sock.close()

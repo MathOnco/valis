@@ -2053,11 +2053,19 @@ def _shared_threadpool_controller():
     deadlocks. Doing it once at import, before any worker threads exist, avoids
     that for both sklearn's internal limits and ours.
     """
-    try:
-        from sklearn.utils import parallel as sk_parallel
-        return sk_parallel._get_threadpool_controller()
-    except (ImportError, AttributeError):
-        return ThreadpoolController()
+    import importlib
+    import warnings
+    for modname in ("sklearn.utils.parallel", "sklearn.utils.fixes"):
+        try:
+            mod = importlib.import_module(modname)
+        except ImportError:
+            continue
+        get_controller = getattr(mod, "_get_threadpool_controller", None)
+        if get_controller is not None:
+            return get_controller()
+    warnings.warn("sklearn has no shared ThreadpoolController; it will build one lazily in "
+                  "worker threads, which can deadlock with threadpoolctl < 3.7")
+    return ThreadpoolController()
 
 
 _THREADPOOL_CONTROLLER = _shared_threadpool_controller()
